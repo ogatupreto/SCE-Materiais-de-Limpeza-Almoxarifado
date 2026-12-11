@@ -3,7 +3,9 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Camera, CheckCircle2, Package, Plus, Search, Trash2 } from 'lucide-react';
 import { BarcodeScanner } from '../components/BarcodeScanner';
 import { useNetwork } from '../context/NetworkContext';
+import { useSync } from '../context/SyncContext';
 import { apiFetch } from '../lib/api';
+import { generateClientUuid } from '../lib/syncEngine';
 import {
   clearPickingDraft,
   loadPickingDraft,
@@ -29,6 +31,7 @@ interface PickingItem {
 
 export function PickingPage() {
   const { status: netStatus } = useNetwork();
+  const { enqueueEntrega } = useSync();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const editIdParam = searchParams.get('edit');
@@ -174,17 +177,27 @@ export function PickingPage() {
       setErr('Adicione ao menos um material à separação.');
       return;
     }
-    if (netStatus === 'offline') {
-      setErr('Você está sem conexão. Seu rascunho está salvo no aparelho — aguarde o sinal voltar para enviar.');
-      return;
-    }
-
     const payload = {
+      client_uuid: editingId ? undefined : generateClientUuid(),
       posto_id: postoId,
       status: targetStatus,
       observacoes,
       itens: itens.map((i) => ({ produto_id: i.produto_id, quantidade: i.quantidade })),
     };
+
+    if (netStatus === 'offline') {
+      if (editingId) {
+        setErr('Edição de pedido já existente requer conexão. Seu rascunho continua salvo.');
+        return;
+      }
+      const postoNome = postos.find((p) => p.id === postoId)?.nome || `Posto #${postoId}`;
+      await enqueueEntrega(payload, `Separação ${postoNome} (${itens.length} itens)`);
+      clearPickingDraft();
+      setItens([]);
+      setObservacoes('');
+      setMsg('Sem conexão: pedido salvo na fila offline e será enviado automaticamente ao reconectar!');
+      return;
+    }
 
     try {
       if (editingId) {

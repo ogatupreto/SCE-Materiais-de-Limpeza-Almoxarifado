@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { NetworkProvider } from './context/NetworkContext';
+import { SyncProvider } from './context/SyncContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
@@ -8,6 +9,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { PickingPage } from './pages/PickingPage';
 import { EntregasPage } from './pages/EntregasPage';
 import { NfeCheckPage } from './pages/NfeCheckPage';
+import { InventarioPage } from './pages/InventarioPage';
 import { EntradasPage } from './pages/EntradasPage';
 import { ProductsPage } from './pages/ProductsPage';
 import { PostosPage } from './pages/PostosPage';
@@ -35,6 +37,7 @@ function AppRoutes() {
       <Routes>
         <Route path="/" element={<DashboardPage />} />
         <Route path="/separacao" element={<PickingPage />} />
+        <Route path="/inventario" element={<InventarioPage />} />
         <Route path="/entregas" element={<EntregasPage />} />
         <Route path="/conferir-nfe" element={<NfeCheckPage />} />
         <Route path="/entradas" element={<EntradasPage />} />
@@ -58,9 +61,11 @@ export default function App() {
     <ErrorBoundary>
       <NetworkProvider>
         <AuthProvider>
-          <BrowserRouter>
-            <AppRoutes />
-          </BrowserRouter>
+          <SyncProvider>
+            <BrowserRouter>
+              <AppRoutes />
+            </BrowserRouter>
+          </SyncProvider>
         </AuthProvider>
       </NetworkProvider>
     </ErrorBoundary>

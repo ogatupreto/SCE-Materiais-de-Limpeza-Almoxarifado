@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 interface EntradaRow {
   id: number;
   tipo: string;
+  modo_atualizacao?: string;
   status: string;
   numero_nf: string;
   nome_fornecedor: string;
@@ -163,7 +164,16 @@ export function EntradasPage() {
               <tr key={r.id} className="hover:bg-slate-50">
                 <td className="px-4 py-3 font-mono text-xs">{r.id}</td>
                 <td className="px-4 py-3 font-medium">
-                  {r.numero_nf || '-'} <span className="text-xs text-slate-400">({r.tipo})</span>
+                  {r.numero_nf || '-'}{' '}
+                  <span className="text-xs text-slate-500">
+                    (
+                    {r.tipo === 'NFE'
+                      ? 'NF-e'
+                      : r.modo_atualizacao === 'INVENTARIO'
+                        ? 'INVENTÁRIO'
+                        : 'ENTRADA'}
+                    )
+                  </span>
                 </td>
                 <td className="px-4 py-3">{r.nome_fornecedor}</td>
                 <td className="px-4 py-3">

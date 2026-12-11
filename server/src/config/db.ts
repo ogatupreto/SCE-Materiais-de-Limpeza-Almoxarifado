@@ -216,6 +216,57 @@ export function initDatabase(dbPath: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_mov_produto_data ON movimentacoes_estoque(produto_id, criado_em);
   `);
 
+  // Migrações aditivas seguras (sem perda de dados em bancos já existentes)
+  const hasColumn = (table: string, col: string): boolean => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === col);
+  };
+
+  const pendingMigrations: Array<{ table: string; col: string; ddl: string }> = [
+    {
+      table: 'entradas',
+      col: 'modo_atualizacao',
+      ddl: "ALTER TABLE entradas ADD COLUMN modo_atualizacao TEXT NOT NULL DEFAULT 'SOMA'",
+    },
+    {
+      table: 'entradas',
+      col: 'client_uuid',
+      ddl: 'ALTER TABLE entradas ADD COLUMN client_uuid TEXT',
+    },
+    {
+      table: 'entregas',
+      col: 'client_uuid',
+      ddl: 'ALTER TABLE entregas ADD COLUMN client_uuid TEXT',
+    },
+  ].filter((m) => !hasColumn(m.table, m.col));
+
+  if (pendingMigrations.length > 0) {
+    // Backup automático de segurança antes de aplicar migração em banco já populado
+    try {
+      const existingUsers = db.prepare('SELECT COUNT(*) as c FROM usuarios').get() as { c: number };
+      if (existingUsers.c > 0 && dbPath !== ':memory:') {
+        fs.mkdirSync(env.backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const target = path.join(env.backupDir, `pre-migration-${stamp}.db`);
+        const escaped = target.replace(/'/g, "''");
+        db.exec(`VACUUM INTO '${escaped}'`);
+      }
+    } catch (err) {
+      console.warn('[DB Migration] Aviso ao gerar backup pré-migração:', err);
+    }
+
+    for (const m of pendingMigrations) {
+      db.exec(m.ddl);
+    }
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_entradas_client_uuid
+      ON entradas(client_uuid) WHERE client_uuid IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_entregas_client_uuid
+      ON entregas(client_uuid) WHERE client_uuid IS NOT NULL;
+  `);
+
   // Seed default Admin user if none exists (parametrizável via .env)
   const userCount = db.prepare('SELECT COUNT(*) as c FROM usuarios').get() as { c: number };
   if (userCount.c === 0) {

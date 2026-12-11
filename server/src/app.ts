@@ -43,7 +43,7 @@ export function createApp() {
     app.use(
       express.static(env.clientDistDir, {
         setHeaders(res, filePath) {
-          if (filePath.endsWith('index.html')) {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
             res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
           }
         },

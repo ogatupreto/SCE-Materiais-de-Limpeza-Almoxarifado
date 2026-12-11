@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, ClipboardCheck, Package, ScanBarcode, Truck } from 'lucide-react';
+import { AlertTriangle, ClipboardCheck, ClipboardList, Package, ScanBarcode, Truck } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
 interface DashboardData {
@@ -34,7 +34,17 @@ export function DashboardPage() {
       </div>
 
       {/* Atalhos rápidos Mobile/Desktop */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Link
+          to="/inventario"
+          className="flex items-center gap-3 rounded-xl bg-teal-600 p-4 text-white shadow-sm hover:bg-teal-700"
+        >
+          <ClipboardList className="h-8 w-8 shrink-0" />
+          <div>
+            <p className="font-bold">Inventário / Entrada</p>
+            <p className="text-xs text-teal-100">Bipar estoque presencial (offline)</p>
+          </div>
+        </Link>
         <Link
           to="/separacao"
           className="flex items-center gap-3 rounded-xl bg-emerald-600 p-4 text-white shadow-sm hover:bg-emerald-700"

@@ -14,6 +14,7 @@ const itemSchema = z.object({
 });
 
 const entregaSchema = z.object({
+  client_uuid: z.string().trim().min(8).max(120).optional(),
   posto_id: z.number().int().positive(),
   status: z.enum(['EM_SEPARACAO', 'PRONTO_PARA_ENTREGA']).optional().default('EM_SEPARACAO'),
   observacoes: z.string().optional().default(''),
@@ -111,16 +112,31 @@ router.post('/', (req, res) => {
   }
 
   try {
-    const id = runTransaction((db) => {
+    const { id, alreadySynced } = runTransaction((db) => {
+      if (parsed.data.client_uuid) {
+        const existing = db
+          .prepare('SELECT id FROM entregas WHERE client_uuid = ?')
+          .get(parsed.data.client_uuid) as { id: number } | undefined;
+        if (existing) {
+          return { id: existing.id, alreadySynced: true };
+        }
+      }
+
       const posto = db.prepare('SELECT id FROM postos_servico WHERE id = ?').get(parsed.data.posto_id);
       if (!posto) throw new Error('Posto de serviço não encontrado.');
 
       const info = db
         .prepare(`
-          INSERT INTO entregas (posto_id, status, usuario_separador_id, observacoes)
-          VALUES (?, ?, ?, ?)
+          INSERT INTO entregas (posto_id, status, usuario_separador_id, observacoes, client_uuid)
+          VALUES (?, ?, ?, ?, ?)
         `)
-        .run(parsed.data.posto_id, parsed.data.status, req.user!.id, parsed.data.observacoes);
+        .run(
+          parsed.data.posto_id,
+          parsed.data.status,
+          req.user!.id,
+          parsed.data.observacoes,
+          parsed.data.client_uuid ?? null
+        );
 
       const entregaId = Number(info.lastInsertRowid);
       const shouldDeduct = DEDUCTED_STATUSES.has(parsed.data.status);
@@ -160,11 +176,13 @@ router.post('/', (req, res) => {
         }
       }
 
-      return entregaId;
+      return { id: entregaId, alreadySynced: false };
     });
 
-    logAudit(req.user!.id, 'CRIAR_ENTREGA', 'entregas', id, { status: parsed.data.status });
-    res.status(201).json({ id, ok: true });
+    if (!alreadySynced) {
+      logAudit(req.user!.id, 'CRIAR_ENTREGA', 'entregas', id, { status: parsed.data.status });
+    }
+    res.status(alreadySynced ? 200 : 201).json({ id, ok: true, already_synced: alreadySynced });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao criar separação.' });
   }

@@ -245,6 +245,281 @@ router.post('/manual', requireAdmin, (req, res) => {
   res.status(201).json({ id: entradaId, ok: true });
 });
 
+const inventarioLoteSchema = z.object({
+  client_uuid: z.string().trim().min(8).max(120),
+  modo: z.enum(['SOMA', 'INVENTARIO']),
+  titulo_lote: z.string().trim().optional().default(''),
+  observacoes: z.string().optional().default(''),
+  itens: z
+    .array(
+      z.object({
+        temp_key: z.string().optional(),
+        produto_id: z.number().int().positive().optional(),
+        novo_produto: z
+          .object({
+            nome: z.string().trim().min(2),
+            descricao: z.string().optional().default(''),
+            categoria: z.string().optional().default('Geral'),
+            unidade_padrao: z.string().trim().min(1).default('UN'),
+            estoque_minimo: z.coerce.number().min(0).default(0),
+            codigos_barras: z
+              .array(
+                z.object({
+                  codigo: z.string().trim().min(1),
+                  descricao_embalagem: z.string().optional().default(''),
+                })
+              )
+              .optional()
+              .default([]),
+          })
+          .optional(),
+        atualizar_produto: z
+          .object({
+            nome: z.string().trim().min(2).optional(),
+            descricao: z.string().optional(),
+            categoria: z.string().optional(),
+            unidade_padrao: z.string().trim().min(1).optional(),
+            estoque_minimo: z.coerce.number().min(0).optional(),
+            novo_codigo_barras: z.string().trim().optional(),
+          })
+          .optional(),
+        quantidade_informada: z.coerce.number().min(0),
+        unidade_informada: z.string().optional().default('UN'),
+        fator_conversao: z.coerce.number().positive().optional().default(1),
+        saldo_snapshot_cliente: z.coerce.number().optional(),
+      })
+    )
+    .min(1, 'Adicione ao menos um item ao lote.'),
+});
+
+// Inventário / Entrada Presencial em Lote (liberado para Admin e Usuário, idempotente via client_uuid)
+router.post('/inventario-lote', (req, res) => {
+  const parsed = inventarioLoteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos no lote.' });
+    return;
+  }
+
+  try {
+    const result = runTransaction((db) => {
+      // Idempotência: se client_uuid já foi processado, retorna sem duplicar estoque
+      const existing = db
+        .prepare('SELECT id FROM entradas WHERE client_uuid = ?')
+        .get(parsed.data.client_uuid) as { id: number } | undefined;
+
+      if (existing) {
+        const itemsRows = db
+          .prepare('SELECT produto_id FROM entrada_itens WHERE entrada_id = ? ORDER BY id ASC')
+          .all(existing.id) as Array<{ produto_id: number }>;
+        const productMap: Record<string, number> = {};
+        parsed.data.itens.forEach((it, idx) => {
+          const key = it.temp_key || String(idx);
+          if (itemsRows[idx]?.produto_id) {
+            productMap[key] = itemsRows[idx].produto_id;
+          }
+        });
+        return {
+          id: existing.id,
+          already_synced: true,
+          product_map: productMap,
+          conflitos: [] as Array<{ produto_id: number; nome: string; esperado: number; atual_servidor: number }>,
+        };
+      }
+
+      const titulo =
+        parsed.data.titulo_lote ||
+        (parsed.data.modo === 'INVENTARIO' ? 'Inventário Presencial' : 'Entrada Presencial');
+
+      const info = db
+        .prepare(`
+          INSERT INTO entradas (
+            tipo, status, modo_atualizacao, client_uuid, nome_fornecedor,
+            data_emissao, observacoes, usuario_id, conferido_em
+          ) VALUES ('MANUAL', 'CONFIRMADA', ?, ?, ?, date('now', 'localtime'), ?, ?, datetime('now', 'localtime'))
+        `)
+        .run(
+          parsed.data.modo,
+          parsed.data.client_uuid,
+          titulo,
+          parsed.data.observacoes,
+          req.user!.id
+        );
+
+      const entradaId = Number(info.lastInsertRowid);
+      const productMap: Record<string, number> = {};
+      const conflitos: Array<{ produto_id: number; nome: string; esperado: number; atual_servidor: number }> = [];
+
+      for (let idx = 0; idx < parsed.data.itens.length; idx++) {
+        const item = parsed.data.itens[idx];
+        const key = item.temp_key || String(idx);
+        let prodId = item.produto_id;
+
+        if (!prodId && item.novo_produto) {
+          // Evita duplicidade caso outro aparelho já tenha cadastrado o mesmo código de barras
+          for (const cb of item.novo_produto.codigos_barras) {
+            const foundByCode = db
+              .prepare('SELECT produto_id FROM produto_codigos_barras WHERE codigo = ? LIMIT 1')
+              .get(cb.codigo) as { produto_id: number } | undefined;
+            if (foundByCode) {
+              prodId = foundByCode.produto_id;
+              break;
+            }
+          }
+
+          if (!prodId) {
+            const pInfo = db
+              .prepare(`
+                INSERT INTO produtos (nome, descricao, categoria, unidade_padrao, estoque_minimo, ativo)
+                VALUES (?, ?, ?, ?, ?, 1)
+              `)
+              .run(
+                item.novo_produto.nome,
+                item.novo_produto.descricao,
+                item.novo_produto.categoria,
+                item.novo_produto.unidade_padrao.toUpperCase(),
+                item.novo_produto.estoque_minimo
+              );
+            prodId = Number(pInfo.lastInsertRowid);
+
+            const insertBc = db.prepare(
+              'INSERT OR IGNORE INTO produto_codigos_barras (produto_id, codigo, descricao_embalagem) VALUES (?, ?, ?)'
+            );
+            for (const cb of item.novo_produto.codigos_barras) {
+              insertBc.run(prodId, cb.codigo, cb.descricao_embalagem || '');
+            }
+          }
+        }
+
+        if (!prodId) {
+          throw new Error(`Item #${idx + 1} sem produto_id nem dados de novo_produto.`);
+        }
+
+        // Edição rápida inline de produto existente
+        if (item.atualizar_produto) {
+          const up = item.atualizar_produto;
+          const fields: string[] = [];
+          const vals: (string | number)[] = [];
+          if (up.nome !== undefined) {
+            fields.push('nome = ?');
+            vals.push(up.nome);
+          }
+          if (up.descricao !== undefined) {
+            fields.push('descricao = ?');
+            vals.push(up.descricao);
+          }
+          if (up.categoria !== undefined) {
+            fields.push('categoria = ?');
+            vals.push(up.categoria);
+          }
+          if (up.unidade_padrao !== undefined) {
+            fields.push('unidade_padrao = ?');
+            vals.push(up.unidade_padrao.toUpperCase());
+          }
+          if (up.estoque_minimo !== undefined) {
+            fields.push('estoque_minimo = ?');
+            vals.push(up.estoque_minimo);
+          }
+          if (fields.length > 0) {
+            fields.push("atualizado_em = datetime('now', 'localtime')");
+            vals.push(prodId);
+            db.prepare(`UPDATE produtos SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
+          }
+          if (up.novo_codigo_barras) {
+            db.prepare(
+              'INSERT OR IGNORE INTO produto_codigos_barras (produto_id, codigo, descricao_embalagem) VALUES (?, ?, ?)'
+            ).run(prodId, up.novo_codigo_barras, '');
+          }
+        }
+
+        const prod = db
+          .prepare('SELECT id, nome, unidade_padrao, estoque_atual FROM produtos WHERE id = ?')
+          .get(prodId) as { id: number; nome: string; unidade_padrao: string; estoque_atual: number } | undefined;
+        if (!prod) {
+          throw new Error(`Produto #${prodId} não encontrado.`);
+        }
+
+        productMap[key] = prod.id;
+
+        const fator = item.fator_conversao || 1;
+        const qtdFinal = Number((item.quantidade_informada * fator).toFixed(4));
+        const saldoAnterior = prod.estoque_atual;
+
+        let novoSaldo: number;
+        let delta: number;
+        let movTipo: 'ENTRADA_MANUAL' | 'AJUSTE_MANUAL';
+        let motivoMov: string;
+        let obsDivergencia = '';
+
+        if (parsed.data.modo === 'INVENTARIO') {
+          novoSaldo = qtdFinal;
+          delta = Number((novoSaldo - saldoAnterior).toFixed(4));
+          movTipo = 'AJUSTE_MANUAL';
+          motivoMov = `Inventário presencial (${titulo})`;
+          if (
+            item.saldo_snapshot_cliente !== undefined &&
+            Number(item.saldo_snapshot_cliente) !== Number(saldoAnterior)
+          ) {
+            conflitos.push({
+              produto_id: prod.id,
+              nome: prod.nome,
+              esperado: item.saldo_snapshot_cliente,
+              atual_servidor: saldoAnterior,
+            });
+            obsDivergencia = `Saldo servidor mudou de ${item.saldo_snapshot_cliente} para ${saldoAnterior} antes da sincronização`;
+          }
+        } else {
+          delta = qtdFinal;
+          novoSaldo = Number((saldoAnterior + delta).toFixed(4));
+          movTipo = 'ENTRADA_MANUAL';
+          motivoMov = `Entrada presencial (${titulo})`;
+        }
+
+        db.prepare(`
+          INSERT INTO entrada_itens (
+            entrada_id, produto_id, descricao_xml, unidade_xml,
+            qtd_xml, fator_conversao, qtd_conferida_xml, qtd_estoque_final, observacao_divergencia
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          entradaId,
+          prod.id,
+          prod.nome,
+          (item.unidade_informada || prod.unidade_padrao || 'UN').toUpperCase(),
+          item.quantidade_informada,
+          fator,
+          item.quantidade_informada,
+          qtdFinal,
+          obsDivergencia
+        );
+
+        db.prepare(
+          "UPDATE produtos SET estoque_atual = ?, atualizado_em = datetime('now', 'localtime') WHERE id = ?"
+        ).run(novoSaldo, prod.id);
+
+        db.prepare(`
+          INSERT INTO movimentacoes_estoque
+            (produto_id, tipo, quantidade_delta, saldo_anterior, saldo_posterior, referencia_tipo, referencia_id, motivo, usuario_id)
+          VALUES (?, ?, ?, ?, ?, 'ENTRADA', ?, ?, ?)
+        `).run(prod.id, movTipo, delta, saldoAnterior, novoSaldo, entradaId, motivoMov, req.user!.id);
+      }
+
+      return { id: entradaId, already_synced: false, product_map: productMap, conflitos };
+    });
+
+    if (!result.already_synced) {
+      logAudit(req.user!.id, 'INVENTARIO_PRESENCIAL_LOTE', 'entradas', result.id, {
+        modo: parsed.data.modo,
+        client_uuid: parsed.data.client_uuid,
+        total_itens: parsed.data.itens.length,
+        conflitos: result.conflitos,
+      });
+    }
+
+    res.status(result.already_synced ? 200 : 201).json({ ok: true, ...result });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao processar lote.' });
+  }
+});
+
 // Confirmação de entrada NF-e (com conversão em tempo real)
 router.post('/:id/confirmar', (req, res) => {
   const id = Number(req.params.id);

@@ -4,10 +4,13 @@ import {
   BarChart3,
   Building2,
   ClipboardCheck,
+  ClipboardList,
+  CloudUpload,
   FileInput,
   LayoutDashboard,
   LogOut,
   Package,
+  RefreshCw,
   ScanBarcode,
   Settings,
   Truck,
@@ -17,10 +20,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useNetwork } from '../context/NetworkContext';
+import { useSync } from '../context/SyncContext';
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth();
   const { status } = useNetwork();
+  const { pendingCount, syncing, lastSyncNotice, syncNow } = useSync();
   const location = useLocation();
   const navigate = useNavigate();
   const [loggingOut, setLoggingOut] = useState(false);
@@ -38,6 +43,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   const navItems = [
     { to: '/', label: 'Início', icon: LayoutDashboard, adminOnly: false },
+    { to: '/inventario', label: 'Inventário', icon: ClipboardList, adminOnly: false },
     { to: '/separacao', label: 'Separação', icon: ScanBarcode, adminOnly: false },
     { to: '/entregas', label: 'Entregas', icon: Truck, adminOnly: false },
     { to: '/conferir-nfe', label: 'Conferir NF-e', icon: ClipboardCheck, adminOnly: false },
@@ -115,7 +121,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
             Controle de Estoque — Materiais de Limpeza
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            {pendingCount > 0 && (
+              <button
+                type="button"
+                disabled={syncing || status === 'offline'}
+                onClick={() => void syncNow()}
+                title="Sincronizar lotes salvos offline"
+                className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-200 disabled:opacity-70"
+              >
+                {syncing ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CloudUpload className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {syncing ? 'Sincronizando...' : `${pendingCount} pend.`}
+                </span>
+              </button>
+            )}
             {status === 'online' && (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700">
                 <Wifi className="h-3.5 w-3.5" /> Online
@@ -155,8 +179,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
             }`}
           >
             {status === 'offline'
-              ? 'Sem conexão com o servidor do almoxarifado. Na tela de Separação, seu rascunho continua salvo localmente no celular.'
-              : 'Conexão instável com o servidor. Aguarde a estabilização antes de confirmar envios.'}
+              ? 'Sem conexão com o servidor. Inventário e Separação continuam funcionando offline e sincronizarão automaticamente ao reconectar.'
+              : 'Conexão instável com o servidor. Seus lançamentos estão protegidos no cache local.'}
+          </div>
+        )}
+        {lastSyncNotice && pendingCount === 0 && (
+          <div className="no-print bg-emerald-600 px-4 py-1.5 text-center text-xs font-medium text-white">
+            {lastSyncNotice}
           </div>
         )}
 

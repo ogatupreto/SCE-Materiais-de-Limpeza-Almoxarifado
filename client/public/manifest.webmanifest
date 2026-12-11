@@ -1,0 +1,9 @@
+{
+  "name": "SCE — Materiais de Limpeza (Almoxarifado)",
+  "short_name": "SCE Estoque",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#059669",
+  "lang": "pt-BR"
+}
