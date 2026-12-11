@@ -2,7 +2,7 @@
 
 ## 1. Objetivo e Visão Geral
 
-Construir uma aplicação web completa, responsiva (Desktop e Mobile) e 100% autônoma em rede local (LAN) para gerenciar o **almoxarifado de materiais de limpeza**, rodando na máquina **Windows** do almoxarifado com **Node.js + SQLite** na porta **`12345`**.
+Construir uma aplicação web completa, responsiva (Desktop e Mobile) e 100% autônoma em rede local (LAN) para gerenciar o **almoxarifado de materiais de limpeza**, rodando na máquina **Windows** do almoxarifado com **Node.js + SQLite** na porta **`443`**.
 
 O sistema resolve o ciclo completo de operação:
 - **Entradas via XML de NF-e** (upload manual ou pasta monitorada) + **conferência física no celular** lendo o código de barras (chave de 44 dígitos) da DANFE, com fator de conversão caixa/unidade ajustável em tempo real e tela de revisão crítica de entradas (CRUD).
@@ -16,13 +16,13 @@ O sistema resolve o ciclo completo de operação:
 ## 2. Revisão do Usuário Necessária
 
 > [!IMPORTANT]
-> **HTTPS Local na Porta `12345` (Obrigatório para Câmera nos Celulares)**
-> Navegadores modernos (Chrome Android e Safari iOS) bloqueiam a câmera (`getUserMedia`) em IPs de rede local sobre HTTP puro. O sistema rodará em `https://<IP-DA-MAQUINA>:12345` com certificado local gerado por script automatizado (`mkcert`/OpenSSL). Na primeira configuração, será necessário instalar o arquivo do certificado raiz (`ca.crt`) nos celulares usados no almoxarifado (guia passo a passo será entregue junto ao projeto).
+> **HTTPS Local na Porta `443` (Obrigatório para Câmera nos Celulares)**
+> Navegadores modernos (Chrome Android e Safari iOS) bloqueiam a câmera (`getUserMedia`) em IPs de rede local sobre HTTP puro. O sistema rodará em `https://<IP-DA-MAQUINA>:443` com certificado local gerado por script automatizado (`mkcert`/OpenSSL). Na primeira configuração, será necessário instalar o arquivo do certificado raiz (`ca.crt`) nos celulares usados no almoxarifado (guia passo a passo será entregue junto ao projeto).
 
 > [!IMPORTANT]
 > **Proxy Corporativo e Funcionamento 100% Offline de Internet**
 > - Em tempo de execução, o sistema **não faz nenhuma requisição externa** (fontes, ícones, biblioteca de leitor de código de barras, gerador de PDF e XLSX serão empacotados localmente).
-> - Nos dispositivos (PCs e celulares) que acessam a rede via proxy corporativo, o IP/hostname da máquina do almoxarifado deve estar na **lista de exceções (bypass) do proxy** para a porta `12345` (ex.: `NO_PROXY` / exceções de LAN do Windows/Wi-Fi).
+> - Nos dispositivos (PCs e celulares) que acessam a rede via proxy corporativo, o IP/hostname da máquina do almoxarifado deve estar na **lista de exceções (bypass) do proxy** para a porta `443` (ex.: `NO_PROXY` / exceções de LAN do Windows/Wi-Fi).
 > - O servidor Node terá suporte explícito a `trust proxy` e tratamento de variáveis `HTTP_PROXY`/`HTTPS_PROXY` durante instalação de pacotes (`npm`).
 
 > [!WARNING]
@@ -34,9 +34,9 @@ O sistema resolve o ciclo completo de operação:
 
 ## 3. Arquitetura Técnica
 
-### 3.1 Stack Selecionada (Monólito em Porta Única `12345`)
+### 3.1 Stack Selecionada (Monólito em Porta Única `443`)
 
-Servir a API REST, os arquivos estáticos do Frontend e as fotos de produtos na **mesma porta `12345`** elimina problemas de CORS, múltiplas portas em firewall corporativo e bloqueios de proxy.
+Servir a API REST, os arquivos estáticos do Frontend e as fotos de produtos na **mesma porta `443`** elimina problemas de CORS, múltiplas portas em firewall corporativo e bloqueios de proxy.
 
 | Camada | Tecnologia | Motivo da Escolha |
 | :--- | :--- | :--- |
@@ -62,7 +62,7 @@ flowchart LR
         PC["PCs da Empresa (Browser HTTPS)"]
     end
 
-    subgraph WinServer ["Máquina Windows do Almoxarifado — Porta 12345 (HTTPS)"]
+    subgraph WinServer ["Máquina Windows do Almoxarifado — Porta 443 (HTTPS)"]
         NODE["Servidor Node.js + Express (API + Front React + Fotos)"]
         WATCH["Monitor de Pasta XML (chokidar)"]
         SQLITE[("SQLite DB (WAL)")]
@@ -76,8 +76,8 @@ flowchart LR
 
     PRINTER["Impressora Padrão do Windows"]
 
-    MOB -->|"HTTPS :12345 (bypass proxy)"| NODE
-    PC -->|"HTTPS :12345 (bypass proxy)"| NODE
+    MOB -->|"HTTPS :443 (bypass proxy)"| NODE
+    PC -->|"HTTPS :443 (bypass proxy)"| NODE
     WATCH -->|"Lê novos .xml"| FS_XML
     WATCH -->|"Insere PENDENTE_CONFERENCIA"| SQLITE
     NODE <--> SQLITE
@@ -419,7 +419,7 @@ stateDiagram-v2
 ```text
 SCE Materiais de Limpeza (Almoxarifado)/
 ├── package.json                     # Scripts raiz (dev, build, start, cert:generate, test)
-├── .env.example                     # Porta 12345, pastas de XML/PDF/Backup, chave criptografia, HTTPS
+├── .env.example                     # Porta 443, pastas de XML/PDF/Backup, chave criptografia, HTTPS
 ├── scripts/
 │   ├── generate-cert.ps1            # Gera CA local + certificado HTTPS para IP/hostname da LAN
 │   ├── start-almoxarifado.bat       # Inicialização rápida no Windows (com bypass proxy/log)
@@ -433,7 +433,7 @@ SCE Materiais de Limpeza (Almoxarifado)/
 │   └── backups/                     # Backups diários automáticos do SQLite
 ├── server/                          # Backend Node.js + TypeScript + Express
 │   ├── src/
-│   │   ├── index.ts                 # Bootstrap HTTPS/HTTP na porta 12345 + trust proxy + static front
+│   │   ├── index.ts                 # Bootstrap HTTPS/HTTP na porta 443 + trust proxy + static front
 │   │   ├── config/
 │   │   │   ├── env.ts               # Carregamento seguro de variáveis e caminhos Windows
 │   │   │   └── db.ts                # Conexão better-sqlite3, pragmas WAL/FK, migrations e backup diário
@@ -465,7 +465,7 @@ SCE Materiais de Limpeza (Almoxarifado)/
     │   │   ├── AuthContext.tsx      # Sessão, perfil Admin/Usuário
     │   │   └── NetworkContext.tsx   # Heartbeat /api/health + banner Online/Instável/Offline
     │   ├── lib/
-    │   │   ├── api.ts               # Cliente HTTP (mesma origem :12345, timeouts seguros)
+    │   │   ├── api.ts               # Cliente HTTP (mesma origem :443, timeouts seguros)
     │   │   └── offlineStore.ts      # Cache IndexedDB (catálogo com fotos + rascunho de separação)
     │   ├── components/
     │   │   ├── Layout.tsx           # Sidebar Desktop + BottomNav Mobile + Status de Rede
@@ -491,7 +491,7 @@ SCE Materiais de Limpeza (Almoxarifado)/
 
 ## 7. Fases de Implementação (Após Aprovação)
 
-1. **Fase 1 — Fundação, HTTPS 12345, SQLite e Segurança**:
+1. **Fase 1 — Fundação, HTTPS 443, SQLite e Segurança**:
    - Setup do monorepo (`server` + `client`), banco SQLite com migrations iniciais e backup diário, criptografia (`scrypt` + `AES-256-GCM`), autenticação, gestão de usuários, troca de senha na tela de login, endpoint `/api/health` e scripts de certificado HTTPS local.
 2. **Fase 2 — Cadastros Base (Produtos com Fotos/Códigos e Postos de Serviço)**:
    - CRUD completo de produtos, upload e compressão de fotos (PC e câmera mobile), múltiplos códigos de barras por item, controle de estoque mínimo e CRUD de Postos de Serviço.
@@ -517,7 +517,7 @@ SCE Materiais de Limpeza (Almoxarifado)/
 - **Relatórios & XLSX**: verificação dos filtros de período (mês, intervalo, 3m, 6m, 1a) e leitura programática do `.xlsx` gerado confirmando abas, linhas e totais.
 
 ### 8.2 Verificação Manual (Ambiente Real Windows + Celular LAN)
-1. **Rede & Proxy**: subir o servidor na porta `12345` em HTTPS, acessar via IP da LAN no PC e no celular (Android/iOS) confirmando zero requisições externas (aba Network do DevTools) e câmera funcionando nativamente.
+1. **Rede & Proxy**: subir o servidor na porta `443` em HTTPS, acessar via IP da LAN no PC e no celular (Android/iOS) confirmando zero requisições externas (aba Network do DevTools) e câmera funcionando nativamente.
 2. **Queda de Wi-Fi**: iniciar separação no celular, ativar modo avião (confirmar mudança imediata do indicador para "Sem conexão"), continuar consultando itens/fotos e bipando no rascunho local, desativar modo avião e finalizar a separação sem perda de dados.
 3. **Conferência NF-e**: jogar um arquivo `.xml` na pasta monitorada, bipar o código de barras da DANFE no celular, ajustar conversão caixa/unidade na hora e confirmar entrada; depois testar revisão crítica como `Admin` validando o modal de alerta e o recálculo de saldo.
 4. **Impressão Remota**: no celular, tocar em **"Imprimir no PC"** em um pedido pronto; confirmar saída física na impressora padrão do Windows e presença do arquivo `YYYYMMDD NOME_DO_POSTO NUMERO_DA_IMPRESSAO.pdf` na pasta configurada.

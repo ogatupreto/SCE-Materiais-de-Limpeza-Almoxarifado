@@ -42,7 +42,7 @@ function loadOrGenerateSecret(): string {
 
 export const env = {
   rootDir,
-  port: Number(process.env.PORT || 12345),
+  port: Number(process.env.PORT || 443),
   host: process.env.HOST || '0.0.0.0',
   useHttps: (process.env.USE_HTTPS ?? 'true').toLowerCase() === 'true',
   certKeyPath: resolveFromRoot(process.env.CERT_KEY_PATH, 'data/certs/server.key'),

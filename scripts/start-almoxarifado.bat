@@ -1,5 +1,5 @@
 @echo off
-title SCE - Materiais de Limpeza (Almoxarifado) - Porta 12345
+title SCE - Materiais de Limpeza (Almoxarifado) - Porta 443
 cd /d "%~dp0\.."
 
 rem Garante bypass de proxy corporativo para rede local
@@ -10,6 +10,6 @@ if not exist "server\dist\index.js" (
   call npm run build
 )
 
-echo Iniciando servidor na porta 12345...
+echo Iniciando servidor HTTPS na porta 443...
 node server\dist\index.js
 pause

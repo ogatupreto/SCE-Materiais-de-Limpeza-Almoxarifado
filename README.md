@@ -1,6 +1,6 @@
 # SCE — Materiais de Limpeza (Almoxarifado)
 
-Sistema de controle de estoque de materiais de limpeza rodando em **Node.js + SQLite + React** na porta única **`12345`** (HTTPS local), preparado para operar em rede interna corporativa com proxy.
+Sistema de controle de estoque de materiais de limpeza rodando em **Node.js + SQLite + React** na porta única **`443`** (HTTPS local), preparado para operar em rede interna corporativa com proxy.
 
 ## Credenciais iniciais (primeiro acesso)
 - **Nick:** `admin`
@@ -20,8 +20,8 @@ Sistema de controle de estoque de materiais de limpeza rodando em **Node.js + SQ
    .\scripts\generate-cert.ps1
    ```
 4. Inicie o sistema dando duplo clique em `scripts\start-almoxarifado.bat` (ou via `npm start`).
-5. Acesse no PC: `https://localhost:12345` e nos celulares da rede: `https://<IP-DO-PC>:12345`.
+5. Acesse no PC: `https://localhost` e nos celulares da rede: `https://<IP-DO-PC>`.
 
 ## Configuração de Proxy Corporativo e Celulares
 - **Proxy:** Adicione o IP (ou hostname) do PC do almoxarifado na lista de exceções/bypass do proxy do Windows e do Wi-Fi dos celulares. O sistema não faz chamadas externas em tempo de execução.
-- **Certificado nos celulares (para câmera ao vivo):** Baixe o certificado em `https://<IP-DO-PC>:12345/api/settings/ca-cert` (ou na aba **Configurações**) e instale como Certificado CA no Android/iOS.
+- **Certificado nos celulares (para câmera ao vivo):** Baixe o certificado em `https://<IP-DO-PC>/api/settings/ca-cert` (ou na aba **Configurações**) e instale como Certificado CA no Android/iOS.

@@ -38,7 +38,7 @@ export function createApp() {
   app.use('/api/reports', reportsRoutes);
   app.use('/api/settings', settingsRoutes);
 
-  // Frontend compilado (mesma porta 12345 — zero CORS)
+  // Frontend compilado (mesma porta 443 — zero CORS)
   if (fs.existsSync(env.clientDistDir)) {
     app.use(
       express.static(env.clientDistDir, {
