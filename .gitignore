@@ -1,0 +1,44 @@
+# Dependências
+node_modules/
+
+# Builds e caches
+dist/
+server/dist/
+client/dist/
+coverage/
+*.tsbuildinfo
+
+# Variáveis de ambiente e segredos locais
+.env
+.env.*
+!.env.example
+.secret
+*.secret
+
+# Chaves privadas e certificados TLS/HTTPS
+*.key
+*.pem
+*.crt
+*.csr
+*.srl
+*.p12
+*.pfx
+
+# Dados de execução, banco SQLite, uploads, XMLs, PDFs e backups
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+npm-debug.log*
+
+# Sistema operacional e editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

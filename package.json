@@ -1,0 +1,18 @@
+{
+  "name": "sce-materiais-limpeza",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sistema de Controle de Estoque de Materiais de Limpeza (Almoxarifado)",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "build:server": "npm --prefix server run build",
+    "build": "npm --prefix client run build && npm --prefix server run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server run test && npm --prefix client run test",
+    "test:server": "npm --prefix server run test",
+    "test:client": "npm --prefix client run test"
+  }
+}
