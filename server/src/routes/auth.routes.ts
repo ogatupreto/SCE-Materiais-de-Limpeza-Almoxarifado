@@ -2,7 +2,7 @@ import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { getDb, logAudit } from '../config/db.js';
 import { env } from '../config/env.js';
-import { requireAuth, SESSION_COOKIE_NAME } from '../middleware/auth.js';
+import { getSessionIdleMs, requireAuth, SESSION_COOKIE_NAME } from '../middleware/auth.js';
 import { rateLimit } from '../middleware/rateLimit.js';
 import {
   generateSessionToken,
@@ -76,7 +76,8 @@ router.post('/login', rateLimit(20, 15 * 60 * 1000), (req, res) => {
   }
 
   const { raw, hash } = generateSessionToken();
-  const expiraEm = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const idleMs = getSessionIdleMs();
+  const expiraEm = new Date(Date.now() + idleMs).toISOString();
 
   db.prepare('INSERT INTO sessoes (token_hash, usuario_id, expira_em) VALUES (?, ?, ?)').run(
     hash,
@@ -92,6 +93,7 @@ router.post('/login', rateLimit(20, 15 * 60 * 1000), (req, res) => {
   });
 
   res.json({
+    session_idle_minutes: env.sessionIdleMinutes,
     user: {
       id: user.id,
       nome: user.nome,
@@ -113,7 +115,8 @@ router.post('/logout', (req, res) => {
 
     db.prepare('DELETE FROM sessoes WHERE token_hash = ?').run(tokenHash);
     if (session) {
-      logAudit(session.usuario_id, 'LOGOUT', 'usuarios', session.usuario_id);
+      const acao = req.body?.motivo === 'INATIVIDADE' ? 'LOGOUT_INATIVIDADE' : 'LOGOUT';
+      logAudit(session.usuario_id, acao, 'usuarios', session.usuario_id);
     }
   }
 
@@ -123,7 +126,7 @@ router.post('/logout', (req, res) => {
 });
 
 router.get('/me', requireAuth, (req, res) => {
-  res.json({ user: req.user });
+  res.json({ user: req.user, session_idle_minutes: env.sessionIdleMinutes });
 });
 
 // Alteração de senha na tela de login confirmando nick + CPF + data de nascimento

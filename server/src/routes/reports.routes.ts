@@ -1,10 +1,19 @@
 import { Router } from 'express';
-import { getDb } from '../config/db.js';
-import { requireAuth } from '../middleware/auth.js';
+import multer from 'multer';
+import { z } from 'zod';
+import { getDb, logAudit, runTransaction } from '../config/db.js';
+import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { buildExcelBuffer } from '../services/excelReportService.js';
+import { parseEntregasXlsx } from '../services/excelImportService.js';
+import { findDuplicateOrSimilar, normalizeName } from '../services/nameSimilarity.js';
 
 const router = Router();
 router.use(requireAuth);
+
+const uploadXlsx = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
 
 function resolveDateRange(query: Record<string, unknown>): { inicio: string; fim: string; label: string } {
   const preset = String(query.preset || '');
@@ -253,6 +262,441 @@ router.get('/kardex/xlsx', async (req, res) => {
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', 'attachment; filename="relatorio-kardex.xlsx"');
   res.send(buf);
+});
+
+// =========================================================================
+// IMPORTAÇÃO DE ITENS ENTREGUES VIA XLSX (Admin) — Rascunho Pendente -> Baixa
+// =========================================================================
+
+const importItemSchema = z.object({
+  id: z.number().optional(),
+  linha_origem: z.coerce.number().optional().default(0),
+  pedido_ref: z.string().optional().default(''),
+  data_entrega: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Data deve estar no formato YYYY-MM-DD.'),
+  status_entrega: z
+    .enum(['EM_SEPARACAO', 'PRONTO_PARA_ENTREGA', 'IMPRESSO', 'ENTREGUE'])
+    .optional()
+    .default('ENTREGUE'),
+  posto_nome: z.string().trim().min(1, 'Informe o nome do Posto de Serviço.'),
+  produto_nome: z.string().trim().min(1, 'Informe o nome do Material.'),
+  unidade: z.string().trim().min(1).optional().default('UN'),
+  quantidade: z.coerce.number().positive('Quantidade deve ser maior que zero.'),
+  separador_nome: z.string().optional().default(''),
+  recebido_por: z.string().optional().default(''),
+});
+
+const updateImportSchema = z.object({
+  baixar_estoque: z.boolean().optional(),
+  observacoes: z.string().optional(),
+  itens: z.array(importItemSchema).min(1, 'A importação deve conter ao menos um item.'),
+});
+
+function getImportacaoCompleta(id: number) {
+  const db = getDb();
+  const imp = db
+    .prepare(`
+      SELECT i.*, u.nome as usuario_nome
+      FROM importacoes_entregas i
+      LEFT JOIN usuarios u ON u.id = i.usuario_id
+      WHERE i.id = ?
+    `)
+    .get(id) as Record<string, unknown> | undefined;
+  if (!imp) return null;
+
+  const itensRaw = db
+    .prepare('SELECT * FROM importacao_entrega_itens WHERE importacao_id = ? ORDER BY id ASC')
+    .all(id) as Array<Record<string, unknown>>;
+
+  const existingPostos = db
+    .prepare('SELECT id, nome FROM postos_servico')
+    .all() as Array<{ id: number; nome: string }>;
+  const existingProds = db
+    .prepare('SELECT id, nome FROM produtos')
+    .all() as Array<{ id: number; nome: string }>;
+
+  const prodNormSet = new Set(existingProds.map((p) => normalizeName(p.nome)));
+
+  const itens = itensRaw.map((row) => {
+    const postoNome = String(row.posto_nome || '');
+    const prodNome = String(row.produto_nome || '');
+    const { exactDuplicate, similar } = findDuplicateOrSimilar(postoNome, existingPostos);
+    return {
+      ...row,
+      posto_novo: !exactDuplicate,
+      posto_similares: exactDuplicate ? [] : similar.map((s) => s.nome),
+      produto_novo: !prodNormSet.has(normalizeName(prodNome)),
+    };
+  });
+
+  return {
+    ...imp,
+    baixar_estoque: Boolean(imp.baixar_estoque),
+    itens,
+  };
+}
+
+router.get('/entregas/importacoes', requireAdmin, (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT i.*, u.nome as usuario_nome,
+             (SELECT COUNT(*) FROM importacao_entrega_itens it WHERE it.importacao_id = i.id) as total_itens
+      FROM importacoes_entregas i
+      LEFT JOIN usuarios u ON u.id = i.usuario_id
+      ORDER BY CASE WHEN i.status = 'PENDENTE' THEN 0 ELSE 1 END, i.atualizado_em DESC
+      LIMIT 50
+    `)
+    .all() as Array<Record<string, unknown>>;
+
+  res.json(rows.map((r) => ({ ...r, baixar_estoque: Boolean(r.baixar_estoque) })));
+});
+
+router.get('/entregas/importacoes/:id', requireAdmin, (req, res) => {
+  const data = getImportacaoCompleta(Number(req.params.id));
+  if (!data) {
+    res.status(404).json({ error: 'Importação não encontrada.' });
+    return;
+  }
+  res.json(data);
+});
+
+router.post('/entregas/importacoes/upload', requireAdmin, uploadXlsx.single('arquivo'), async (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'Envie um arquivo .xlsx no molde do relatório exportado.' });
+    return;
+  }
+
+  try {
+    const { itens, avisos } = await parseEntregasXlsx(req.file.buffer);
+    const id = runTransaction((db) => {
+      const info = db
+        .prepare(`
+          INSERT INTO importacoes_entregas (nome_arquivo, status, baixar_estoque, usuario_id)
+          VALUES (?, 'PENDENTE', 0, ?)
+        `)
+        .run(req.file!.originalname, req.user!.id);
+
+      const impId = Number(info.lastInsertRowid);
+      const insertItem = db.prepare(`
+        INSERT INTO importacao_entrega_itens (
+          importacao_id, linha_origem, pedido_ref, data_entrega, status_entrega,
+          posto_nome, produto_nome, unidade, quantidade, separador_nome, recebido_por
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const it of itens) {
+        insertItem.run(
+          impId,
+          it.linha_origem,
+          it.pedido_ref,
+          it.data_entrega,
+          it.status_entrega,
+          it.posto_nome,
+          it.produto_nome,
+          it.unidade,
+          it.quantidade,
+          it.separador_nome,
+          it.recebido_por
+        );
+      }
+      return impId;
+    });
+
+    logAudit(req.user!.id, 'UPLOAD_IMPORTACAO_XLSX', 'importacoes_entregas', id, {
+      arquivo: req.file.originalname,
+      total_itens: itens.length,
+    });
+
+    res.status(201).json({ ok: true, id, avisos, importacao: getImportacaoCompleta(id) });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao ler planilha XLSX.' });
+  }
+});
+
+// Salvar Rascunho (permite editar item a item e continuar depois)
+router.put('/entregas/importacoes/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const parsed = updateImportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+    return;
+  }
+
+  try {
+    runTransaction((db) => {
+      const existing = db.prepare('SELECT id, status FROM importacoes_entregas WHERE id = ?').get(id) as
+        | { id: number; status: string }
+        | undefined;
+      if (!existing) throw new Error('NOT_FOUND');
+      if (existing.status !== 'PENDENTE') throw new Error('NOT_PENDING');
+
+      db.prepare(`
+        UPDATE importacoes_entregas
+        SET baixar_estoque = COALESCE(?, baixar_estoque),
+            observacoes = COALESCE(?, observacoes),
+            atualizado_em = datetime('now', 'localtime')
+        WHERE id = ?
+      `).run(
+        parsed.data.baixar_estoque === undefined ? null : parsed.data.baixar_estoque ? 1 : 0,
+        parsed.data.observacoes ?? null,
+        id
+      );
+
+      db.prepare('DELETE FROM importacao_entrega_itens WHERE importacao_id = ?').run(id);
+      const insertItem = db.prepare(`
+        INSERT INTO importacao_entrega_itens (
+          importacao_id, linha_origem, pedido_ref, data_entrega, status_entrega,
+          posto_nome, produto_nome, unidade, quantidade, separador_nome, recebido_por
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const it of parsed.data.itens) {
+        insertItem.run(
+          id,
+          it.linha_origem,
+          it.pedido_ref,
+          it.data_entrega,
+          it.status_entrega,
+          it.posto_nome,
+          it.produto_nome,
+          it.unidade.toUpperCase(),
+          it.quantidade,
+          it.separador_nome,
+          it.recebido_por
+        );
+      }
+    });
+
+    res.json({ ok: true, importacao: getImportacaoCompleta(id) });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Importação não encontrada.' });
+      return;
+    }
+    if (msg === 'NOT_PENDING') {
+      res.status(400).json({ error: 'Apenas importações pendentes podem ser editadas.' });
+      return;
+    }
+    res.status(400).json({ error: msg || 'Erro ao salvar rascunho.' });
+  }
+});
+
+// Salvar Baixa / Confirmar Importação
+router.post('/entregas/importacoes/:id/confirmar', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const overrideBaixar = typeof req.body?.baixar_estoque === 'boolean' ? req.body.baixar_estoque : undefined;
+
+  try {
+    const summary = runTransaction((db) => {
+      const imp = db.prepare('SELECT * FROM importacoes_entregas WHERE id = ?').get(id) as
+        | { id: number; status: string; baixar_estoque: number; nome_arquivo: string; observacoes: string }
+        | undefined;
+      if (!imp) throw new Error('NOT_FOUND');
+      if (imp.status !== 'PENDENTE') throw new Error('NOT_PENDING');
+
+      const itens = db
+        .prepare('SELECT * FROM importacao_entrega_itens WHERE importacao_id = ? ORDER BY id ASC')
+        .all(id) as Array<{
+        pedido_ref: string;
+        data_entrega: string;
+        status_entrega: string;
+        posto_nome: string;
+        produto_nome: string;
+        unidade: string;
+        quantidade: number;
+        separador_nome: string;
+        recebido_por: string;
+      }>;
+
+      if (itens.length === 0) throw new Error('Importação sem itens.');
+
+      const baixarEstoque = overrideBaixar !== undefined ? overrideBaixar : Boolean(imp.baixar_estoque);
+
+      // Carrega mapas case/accent-insensitive de postos e produtos
+      const postosMap = new Map<string, number>();
+      for (const p of db.prepare('SELECT id, nome FROM postos_servico').all() as Array<{ id: number; nome: string }>) {
+        postosMap.set(normalizeName(p.nome), p.id);
+      }
+
+      const prodsMap = new Map<string, { id: number; unidade_padrao: string; estoque_atual: number }>();
+      for (const pr of db
+        .prepare('SELECT id, nome, unidade_padrao, estoque_atual FROM produtos')
+        .all() as Array<{ id: number; nome: string; unidade_padrao: string; estoque_atual: number }>) {
+        prodsMap.set(normalizeName(pr.nome), {
+          id: pr.id,
+          unidade_padrao: pr.unidade_padrao,
+          estoque_atual: pr.estoque_atual,
+        });
+      }
+
+      let postosCriados = 0;
+      let produtosCriados = 0;
+
+      // Agrupa itens por (pedido_ref || data+posto)
+      const groups = new Map<
+        string,
+        {
+          posto_id: number;
+          data_entrega: string;
+          status: string;
+          recebido_por: string;
+          itens: Array<{ produto_id: number; quantidade: number; unidade: string }>;
+        }
+      >();
+
+      for (const it of itens) {
+        const postoKey = normalizeName(it.posto_nome);
+        let postoId = postosMap.get(postoKey);
+        if (!postoId) {
+          const pInfo = db
+            .prepare('INSERT INTO postos_servico (nome, ativo) VALUES (?, 1)')
+            .run(it.posto_nome.trim());
+          postoId = Number(pInfo.lastInsertRowid);
+          postosMap.set(postoKey, postoId);
+          postosCriados += 1;
+        }
+
+        const prodKey = normalizeName(it.produto_nome);
+        let prod = prodsMap.get(prodKey);
+        if (!prod) {
+          const unit = (it.unidade || 'UN').toUpperCase();
+          const prInfo = db
+            .prepare('INSERT INTO produtos (nome, unidade_padrao, estoque_atual, ativo) VALUES (?, ?, 0, 1)')
+            .run(it.produto_nome.trim(), unit);
+          prod = { id: Number(prInfo.lastInsertRowid), unidade_padrao: unit, estoque_atual: 0 };
+          prodsMap.set(prodKey, prod);
+          produtosCriados += 1;
+        }
+
+        const groupKey = it.pedido_ref.trim()
+          ? `REF:${it.pedido_ref.trim()}|P:${postoId}|D:${it.data_entrega}`
+          : `AUTO:P:${postoId}|D:${it.data_entrega}`;
+
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = {
+            posto_id: postoId,
+            data_entrega: it.data_entrega,
+            status: it.status_entrega || 'ENTREGUE',
+            recebido_por: it.recebido_por || '',
+            itens: [],
+          };
+          groups.set(groupKey, group);
+        }
+        group.itens.push({
+          produto_id: prod.id,
+          quantidade: it.quantidade,
+          unidade: (it.unidade || prod.unidade_padrao || 'UN').toUpperCase(),
+        });
+      }
+
+      let entregasCriadas = 0;
+      for (const grp of groups.values()) {
+        const createdAt = `${grp.data_entrega} 12:00:00`;
+        const eInfo = db
+          .prepare(`
+            INSERT INTO entregas (posto_id, status, usuario_separador_id, observacoes, recebido_por, entregue_em, criado_em, atualizado_em)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `)
+          .run(
+            grp.posto_id,
+            grp.status,
+            req.user!.id,
+            `Importado via XLSX (${imp.nome_arquivo})${imp.observacoes ? ` — ${imp.observacoes}` : ''}`,
+            grp.recebido_por,
+            grp.status === 'ENTREGUE' ? createdAt : null,
+            createdAt,
+            createdAt
+          );
+
+        const entregaId = Number(eInfo.lastInsertRowid);
+        entregasCriadas += 1;
+
+        for (const gi of grp.itens) {
+          const currProd = db
+            .prepare('SELECT estoque_atual FROM produtos WHERE id = ?')
+            .get(gi.produto_id) as { estoque_atual: number };
+          const novoSaldo = baixarEstoque
+            ? Number((currProd.estoque_atual - gi.quantidade).toFixed(4))
+            : currProd.estoque_atual;
+          const alertaNeg = baixarEstoque && novoSaldo < 0 ? 1 : 0;
+
+          db.prepare(`
+            INSERT INTO entrega_itens (entrega_id, produto_id, quantidade, unidade_snapshot, alerta_saldo_negativo)
+            VALUES (?, ?, ?, ?, ?)
+          `).run(entregaId, gi.produto_id, gi.quantidade, gi.unidade, alertaNeg);
+
+          if (baixarEstoque) {
+            db.prepare(
+              "UPDATE produtos SET estoque_atual = ?, atualizado_em = datetime('now', 'localtime') WHERE id = ?"
+            ).run(novoSaldo, gi.produto_id);
+            db.prepare(`
+              INSERT INTO movimentacoes_estoque
+                (produto_id, tipo, quantidade_delta, saldo_anterior, saldo_posterior, referencia_tipo, referencia_id, motivo, usuario_id)
+              VALUES (?, 'SAIDA_ENTREGA', ?, ?, ?, 'ENTREGA', ?, ?, ?)
+            `).run(
+              gi.produto_id,
+              -gi.quantidade,
+              currProd.estoque_atual,
+              novoSaldo,
+              entregaId,
+              `Importação XLSX #${id} (${imp.nome_arquivo})`,
+              req.user!.id
+            );
+          }
+        }
+      }
+
+      db.prepare(`
+        UPDATE importacoes_entregas
+        SET status = 'CONFIRMADA', baixar_estoque = ?, confirmado_em = datetime('now', 'localtime'),
+            atualizado_em = datetime('now', 'localtime')
+        WHERE id = ?
+      `).run(baixarEstoque ? 1 : 0, id);
+
+      return {
+        entregas_criadas: entregasCriadas,
+        itens_importados: itens.length,
+        postos_criados: postosCriados,
+        produtos_criados: produtosCriados,
+        baixou_estoque: baixarEstoque,
+      };
+    });
+
+    logAudit(req.user!.id, 'IMPORTAR_ENTREGAS_XLSX', 'importacoes_entregas', id, summary);
+    res.json({ ok: true, ...summary });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg === 'NOT_FOUND') {
+      res.status(404).json({ error: 'Importação não encontrada.' });
+      return;
+    }
+    if (msg === 'NOT_PENDING') {
+      res.status(400).json({ error: 'Esta importação já foi confirmada ou cancelada.' });
+      return;
+    }
+    res.status(400).json({ error: msg || 'Erro ao confirmar baixa da importação.' });
+  }
+});
+
+router.delete('/entregas/importacoes/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT id, status FROM importacoes_entregas WHERE id = ?').get(id) as
+    | { id: number; status: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Importação não encontrada.' });
+    return;
+  }
+  if (existing.status !== 'PENDENTE') {
+    res.status(400).json({ error: 'Apenas importações pendentes podem ser excluídas.' });
+    return;
+  }
+  db.prepare('DELETE FROM importacoes_entregas WHERE id = ?').run(id);
+  logAudit(req.user!.id, 'EXCLUIR_IMPORTACAO_XLSX', 'importacoes_entregas', id);
+  res.json({ ok: true });
 });
 
 export default router;

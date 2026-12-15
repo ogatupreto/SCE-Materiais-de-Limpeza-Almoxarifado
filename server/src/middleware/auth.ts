@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { getDb } from '../config/db.js';
+import { env } from '../config/env.js';
 import { hashToken } from '../services/cryptoService.js';
 
 export interface AuthUser {
@@ -19,6 +20,10 @@ declare global {
 }
 
 export const SESSION_COOKIE_NAME = 'sce_session';
+
+export function getSessionIdleMs(): number {
+  return env.sessionIdleMinutes * 60 * 1000;
+}
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
@@ -47,9 +52,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
 
   if (new Date(row.expira_em).getTime() < Date.now()) {
     db.prepare('DELETE FROM sessoes WHERE token_hash = ?').run(tokenHash);
-    res.status(401).json({ error: 'Sessão expirada.' });
+    res.status(401).json({
+      error: 'Sessão expirada por inatividade.',
+      code: 'SESSION_EXPIRED',
+    });
     return;
   }
+
+  // Sliding expiration: renova por mais 15 minutos a partir desta atividade
+  const nextExpiry = new Date(Date.now() + getSessionIdleMs()).toISOString();
+  db.prepare('UPDATE sessoes SET expira_em = ? WHERE token_hash = ?').run(nextExpiry, tokenHash);
 
   req.user = {
     id: row.id,

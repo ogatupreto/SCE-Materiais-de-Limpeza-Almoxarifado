@@ -23,7 +23,7 @@ import { useNetwork } from '../context/NetworkContext';
 import { useSync } from '../context/SyncContext';
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { user, logout } = useAuth();
+  const { user, logout, idleWarningSeconds, continueSession } = useAuth();
   const { status } = useNetwork();
   const { pendingCount, syncing, lastSyncNotice, syncNow } = useSync();
   const location = useLocation();
@@ -191,6 +191,42 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 md:p-6">{children}</main>
       </div>
+
+      {/* Modal Aviso de Inatividade (últimos 60 segundos antes de encerrar aos 15 min) */}
+      {idleWarningSeconds !== null && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="w-full max-w-sm rounded-2xl bg-white p-6 text-center shadow-2xl"
+          >
+            <h3 className="text-lg font-bold text-slate-900">Sessão prestes a expirar</h3>
+            <p className="mt-2 text-sm text-slate-600">
+              Por inatividade, sua sessão será encerrada em{' '}
+              <strong className="text-red-600">{idleWarningSeconds}s</strong>.
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Seus rascunhos locais de separação/inventário permanecerão salvos no aparelho.
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="rounded-lg border border-slate-300 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Sair agora
+              </button>
+              <button
+                type="button"
+                onClick={() => void continueSession()}
+                className="rounded-lg bg-emerald-600 py-2 text-sm font-bold text-white hover:bg-emerald-700"
+              >
+                Continuar conectado
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Bottom Nav Mobile */}
       <nav className="no-print fixed right-0 bottom-0 left-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white md:hidden">

@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, logoutNotice } = useAuth();
   const navigate = useNavigate();
   const submitBtnRef = useRef<HTMLButtonElement | null>(null);
   const [nick, setNick] = useState('');
@@ -87,6 +87,11 @@ export function LoginPage() {
         </div>
 
         <form onSubmit={handleLogin} className="space-y-4">
+          {logoutNotice && !error && (
+            <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              {logoutNotice}
+            </div>
+          )}
           {error && (
             <div role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
               {error}

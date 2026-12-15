@@ -59,5 +59,6 @@ export const env = {
   pdfOutputDir,
   backupDir,
   defaultPrinter: process.env.DEFAULT_PRINTER || '',
+  sessionIdleMinutes: Math.max(1, Number(process.env.SESSION_IDLE_MINUTES || 15)),
   clientDistDir: path.join(rootDir, 'client', 'dist'),
 };

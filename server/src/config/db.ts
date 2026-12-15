@@ -210,10 +210,38 @@ export function initDatabase(dbPath: string): DatabaseSync {
       criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS importacoes_entregas (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      nome_arquivo TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('PENDENTE', 'CONFIRMADA', 'CANCELADA')) DEFAULT 'PENDENTE',
+      baixar_estoque INTEGER NOT NULL DEFAULT 0,
+      observacoes TEXT DEFAULT '',
+      usuario_id INTEGER REFERENCES usuarios(id),
+      confirmado_em TEXT,
+      criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      atualizado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS importacao_entrega_itens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      importacao_id INTEGER NOT NULL REFERENCES importacoes_entregas(id) ON DELETE CASCADE,
+      linha_origem INTEGER DEFAULT 0,
+      pedido_ref TEXT DEFAULT '',
+      data_entrega TEXT NOT NULL,
+      status_entrega TEXT NOT NULL DEFAULT 'ENTREGUE',
+      posto_nome TEXT NOT NULL,
+      produto_nome TEXT NOT NULL,
+      unidade TEXT NOT NULL DEFAULT 'UN',
+      quantidade REAL NOT NULL,
+      separador_nome TEXT DEFAULT '',
+      recebido_por TEXT DEFAULT ''
+    );
+
     CREATE INDEX IF NOT EXISTS idx_prod_barcodes_codigo ON produto_codigos_barras(codigo);
     CREATE INDEX IF NOT EXISTS idx_entradas_chave ON entradas(chave_acesso);
     CREATE INDEX IF NOT EXISTS idx_entregas_posto_data ON entregas(posto_id, criado_em);
     CREATE INDEX IF NOT EXISTS idx_mov_produto_data ON movimentacoes_estoque(produto_id, criado_em);
+    CREATE INDEX IF NOT EXISTS idx_imp_entregas_status ON importacoes_entregas(status, criado_em);
   `);
 
   // Migrações aditivas seguras (sem perda de dados em bancos já existentes)
