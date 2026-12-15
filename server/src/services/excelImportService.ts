@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import ExcelJS from 'exceljs';
+import { DEFAULT_STREAM_BATCH_SIZE, sleepYield } from './importStreamService.js';
 import { normalizeName } from './nameSimilarity.js';
 
 export interface ParsedEntregaImportItem {
@@ -151,4 +153,114 @@ export async function parseEntregasXlsx(buffer: Buffer): Promise<{
   }
 
   return { itens, avisos };
+}
+
+/**
+ * Leitura em Stream de disco (fs.createReadStream 64KB) de planilhas de Entregas,
+ * emitindo lotes graduais com pausa cooperativa para não sobrecarregar a máquina.
+ */
+export async function streamEntregasXlsx(
+  filePath: string,
+  onBatch: (batch: ParsedEntregaImportItem[], avisos: string[], totalProcessed: number) => Promise<void> | void,
+  options: { batchSize?: number; shouldAbort?: () => boolean } = {}
+): Promise<{ totalParsed: number }> {
+  const batchSize = options.batchSize || DEFAULT_STREAM_BATCH_SIZE;
+  const wb = new ExcelJS.Workbook();
+  const rs = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+  await wb.xlsx.read(rs);
+
+  const ws = wb.worksheets[0];
+  if (!ws) {
+    throw new Error('Planilha XLSX vazia (nenhuma aba encontrada).');
+  }
+
+  let headerFound = false;
+  const colMap: Record<string, number> = {};
+  let batch: ParsedEntregaImportItem[] = [];
+  let batchAvisos: string[] = [];
+  let totalParsed = 0;
+
+  for (let r = 1; r <= ws.rowCount; r++) {
+    if (options.shouldAbort?.()) {
+      return { totalParsed };
+    }
+    const row = ws.getRow(r);
+
+    if (!headerFound) {
+      const found: Record<string, number> = {};
+      row.eachCell((cell, colNumber) => {
+        const norm = normalizeName(cellToString(cell.value));
+        if (norm === 'pedido' || norm === 'pedido id' || norm === 'entrega id') found.pedido_ref = colNumber;
+        else if (norm === 'data' || norm === 'data entrega') found.data_entrega = colNumber;
+        else if (norm === 'status') found.status_entrega = colNumber;
+        else if (norm === 'posto de servico' || norm === 'posto') found.posto_nome = colNumber;
+        else if (norm === 'material' || norm === 'produto' || norm === 'item') found.produto_nome = colNumber;
+        else if (norm === 'unidade' || norm === 'un') found.unidade = colNumber;
+        else if (norm === 'quantidade' || norm === 'qtd') found.quantidade = colNumber;
+        else if (norm === 'separador') found.separador_nome = colNumber;
+        else if (norm === 'recebido por' || norm === 'recebedor') found.recebido_por = colNumber;
+      });
+      if (found.posto_nome && found.produto_nome && found.quantidade) {
+        headerFound = true;
+        Object.assign(colMap, found);
+      }
+      continue;
+    }
+
+    const postoNome = cellToString(row.getCell(colMap.posto_nome).value);
+    const produtoNome = cellToString(row.getCell(colMap.produto_nome).value);
+    const quantidade = parseNumberCell(row.getCell(colMap.quantidade).value);
+
+    if (!postoNome && !produtoNome && quantidade === 0) continue;
+
+    if (!postoNome || !produtoNome || quantidade <= 0) {
+      batchAvisos.push(
+        `Linha ${r} incompleta (Posto="${postoNome}", Material="${produtoNome}", Qtd=${quantidade}).`
+      );
+    }
+
+    const pedidoRef = colMap.pedido_ref ? cellToString(row.getCell(colMap.pedido_ref).value).replace(/^#/, '') : '';
+    const dataEntrega = colMap.data_entrega
+      ? normalizeDateCell(row.getCell(colMap.data_entrega).value)
+      : new Date().toISOString().slice(0, 10);
+    const statusEntrega = colMap.status_entrega
+      ? normalizeStatus(cellToString(row.getCell(colMap.status_entrega).value))
+      : 'ENTREGUE';
+    const unidade = (colMap.unidade ? cellToString(row.getCell(colMap.unidade).value) : 'UN').toUpperCase() || 'UN';
+    const separadorNome = colMap.separador_nome ? cellToString(row.getCell(colMap.separador_nome).value) : '';
+    const recebidoPor = colMap.recebido_por ? cellToString(row.getCell(colMap.recebido_por).value) : '';
+
+    batch.push({
+      linha_origem: r,
+      pedido_ref: pedidoRef,
+      data_entrega: dataEntrega,
+      status_entrega: statusEntrega,
+      posto_nome: postoNome,
+      produto_nome: produtoNome,
+      unidade,
+      quantidade: quantidade > 0 ? quantidade : 1,
+      separador_nome: separadorNome,
+      recebido_por: recebidoPor,
+    });
+    totalParsed += 1;
+
+    if (batch.length >= batchSize) {
+      await onBatch(batch, batchAvisos, totalParsed);
+      batch = [];
+      batchAvisos = [];
+      await sleepYield();
+    }
+  }
+
+  if (!headerFound) {
+    throw new Error(
+      'Cabeçalho não reconhecido. Use o mesmo molde do botão "Exportar XLSX" (colunas obrigatórias: Posto de Serviço, Material e Quantidade).'
+    );
+  }
+
+  if (batch.length > 0 && !options.shouldAbort?.()) {
+    await onBatch(batch, batchAvisos, totalParsed);
+  }
+
+  return { totalParsed };
 }

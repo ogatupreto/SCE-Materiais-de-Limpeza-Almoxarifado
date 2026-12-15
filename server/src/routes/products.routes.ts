@@ -6,6 +6,18 @@ import { z } from 'zod';
 import { getDb, logAudit, runTransaction } from '../config/db.js';
 import { env } from '../config/env.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import {
+  cleanupTempFiles,
+  createDiskUploadSingle,
+  initNdjsonStream,
+  sleepYield,
+  writeNdjsonEvent,
+} from '../services/importStreamService.js';
+import {
+  buildProductsExcelBuffer,
+  streamProductsXlsx,
+  type ProductExportRow,
+} from '../services/productExcelService.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -14,6 +26,7 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
 });
+const uploadProductsXlsx = createDiskUploadSingle('arquivo');
 
 const productSchema = z.object({
   nome: z.string().trim().min(2),
@@ -77,6 +90,324 @@ router.get('/', (req, res) => {
 
   const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
   res.json(attachBarcodes(rows));
+});
+
+// Exportar listagem de produtos em XLSX com ID único (Admin e Usuário)
+router.get('/export/xlsx', async (req, res) => {
+  const db = getDb();
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const onlyActive = req.query.ativo === '1' || req.query.ativo === 'true';
+
+  let sql = 'SELECT * FROM produtos WHERE 1=1';
+  const params: (string | number)[] = [];
+  if (onlyActive) {
+    sql += ' AND ativo = 1';
+  }
+  if (q) {
+    sql += ` AND (nome LIKE ? OR descricao LIKE ? OR categoria LIKE ? OR id IN (SELECT produto_id FROM produto_codigos_barras WHERE codigo LIKE ?))`;
+    const like = `%${q}%`;
+    params.push(like, like, like, like);
+  }
+  sql += ' ORDER BY id ASC';
+
+  const rows = attachBarcodes(db.prepare(sql).all(...params) as Array<Record<string, unknown>>) as unknown as ProductExportRow[];
+  const buf = await buildProductsExcelBuffer(rows);
+
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', 'attachment; filename="produtos-almoxarifado.xlsx"');
+  res.send(buf);
+});
+
+// Prévia em Stream (≤ 60 MB, NDJSON gradual) da importação de produtos com detecção de atualização por ID
+router.post('/import/preview-stream', requireAdmin, uploadProductsXlsx, async (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'Envie uma planilha .xlsx de produtos (máximo 60 MB).' });
+    return;
+  }
+
+  const filePath = req.file.path;
+  let aborted = false;
+  res.on('close', () => {
+    if (!res.writableEnded) aborted = true;
+  });
+
+  initNdjsonStream(res);
+
+  try {
+    const db = getDb();
+    const existingProducts = new Map<number, { id: number; nome: string; estoque_atual: number }>();
+    for (const p of db.prepare('SELECT id, nome, estoque_atual FROM produtos').all() as Array<{
+      id: number;
+      nome: string;
+      estoque_atual: number;
+    }>) {
+      existingProducts.set(p.id, p);
+    }
+
+    const existingBarcodes = new Map<string, number>();
+    for (const bc of db.prepare('SELECT codigo, produto_id FROM produto_codigos_barras').all() as Array<{
+      codigo: string;
+      produto_id: number;
+    }>) {
+      existingBarcodes.set(bc.codigo, bc.produto_id);
+    }
+
+    const seenBarcodesInFile = new Set<string>();
+    const resumo = { total: 0, atualizar: 0, novos: 0, erros: 0 };
+
+    writeNdjsonEvent(res, {
+      type: 'start',
+      arquivo: req.file.originalname,
+      tamanho_bytes: req.file.size,
+    });
+
+    await streamProductsXlsx(
+      filePath,
+      async (batch, processedRows) => {
+        const classified = batch.map((row) => {
+          let acao: 'ATUALIZAR' | 'NOVO' | 'ERRO' = row.id !== null ? 'ATUALIZAR' : 'NOVO';
+          let erro = '';
+          let nome_atual = '';
+          let estoque_atual_servidor: number | null = null;
+
+          if (!row.nome.trim() || row.nome.trim().length < 2) {
+            acao = 'ERRO';
+            erro = 'Nome do produto inválido ou vazio.';
+          } else if (row.id !== null) {
+            const found = existingProducts.get(row.id);
+            if (!found) {
+              acao = 'ERRO';
+              erro = `ID #${row.id} não encontrado no cadastro.`;
+            } else {
+              nome_atual = found.nome;
+              estoque_atual_servidor = found.estoque_atual;
+            }
+          }
+
+          if (acao !== 'ERRO') {
+            for (const code of row.codigos_barras) {
+              if (seenBarcodesInFile.has(code)) {
+                acao = 'ERRO';
+                erro = `Código de barras "${code}" repetido na própria planilha.`;
+                break;
+              }
+              const ownerId = existingBarcodes.get(code);
+              if (ownerId !== undefined && ownerId !== row.id) {
+                acao = 'ERRO';
+                erro = `Código de barras "${code}" já pertence ao produto #${ownerId}.`;
+                break;
+              }
+              seenBarcodesInFile.add(code);
+            }
+          }
+
+          resumo.total += 1;
+          if (acao === 'ATUALIZAR') resumo.atualizar += 1;
+          else if (acao === 'NOVO') resumo.novos += 1;
+          else resumo.erros += 1;
+
+          return {
+            ...row,
+            acao,
+            erro,
+            nome_atual,
+            estoque_atual_servidor,
+          };
+        });
+
+        writeNdjsonEvent(res, {
+          type: 'batch',
+          processed: processedRows,
+          resumo: { ...resumo },
+          itens: classified,
+        });
+      },
+      { shouldAbort: () => aborted }
+    );
+
+    if (!aborted) {
+      writeNdjsonEvent(res, { type: 'done', resumo });
+    }
+  } catch (err: unknown) {
+    writeNdjsonEvent(res, {
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Erro ao ler planilha XLSX em stream.',
+    });
+  } finally {
+    cleanupTempFiles([filePath]);
+    if (!res.writableEnded) res.end();
+  }
+});
+
+const confirmImportSchema = z.object({
+  atualizar_estoque: z.boolean().optional().default(false),
+  itens: z
+    .array(
+      z.object({
+        id: z.number().int().positive().nullable().optional(),
+        acao: z.enum(['ATUALIZAR', 'NOVO']),
+        nome: z.string().trim().min(2),
+        descricao: z.string().optional().default(''),
+        categoria: z.string().optional().default('Geral'),
+        unidade_padrao: z.string().trim().min(1).default('UN'),
+        estoque_atual: z.coerce.number().optional().default(0),
+        estoque_minimo: z.coerce.number().min(0).optional().default(0),
+        codigos_barras: z.array(z.string().trim().min(1)).optional().default([]),
+        ativo: z.boolean().optional().default(true),
+      })
+    )
+    .min(1, 'Nenhum item válido para importar.'),
+});
+
+// Confirmação em lotes graduais (NDJSON) para evitar picos de CPU/lock no SQLite
+router.post('/import/confirm-stream', requireAdmin, async (req, res) => {
+  const parsed = confirmImportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos na confirmação.' });
+    return;
+  }
+
+  let aborted = false;
+  res.on('close', () => {
+    if (!res.writableEnded) aborted = true;
+  });
+
+  initNdjsonStream(res);
+
+  const CHUNK_SIZE = 25;
+  const allItems = parsed.data.itens;
+  const atualizarEstoque = parsed.data.atualizar_estoque;
+  let atualizados = 0;
+  let criados = 0;
+  let ajustesEstoque = 0;
+
+  try {
+    writeNdjsonEvent(res, { type: 'start', total: allItems.length });
+
+    for (let offset = 0; offset < allItems.length; offset += CHUNK_SIZE) {
+      if (aborted) break;
+      const slice = allItems.slice(offset, offset + CHUNK_SIZE);
+
+      runTransaction((db) => {
+        for (const item of slice) {
+          if (item.acao === 'ATUALIZAR' && item.id) {
+            const curr = db
+              .prepare('SELECT id, estoque_atual FROM produtos WHERE id = ?')
+              .get(item.id) as { id: number; estoque_atual: number } | undefined;
+            if (!curr) continue;
+
+            db.prepare(`
+              UPDATE produtos
+              SET nome = ?, descricao = ?, categoria = ?, unidade_padrao = ?,
+                  estoque_minimo = ?, ativo = ?, atualizado_em = datetime('now', 'localtime')
+              WHERE id = ?
+            `).run(
+              item.nome,
+              item.descricao,
+              item.categoria,
+              item.unidade_padrao.toUpperCase(),
+              item.estoque_minimo,
+              item.ativo ? 1 : 0,
+              item.id
+            );
+
+            db.prepare('DELETE FROM produto_codigos_barras WHERE produto_id = ?').run(item.id);
+            const insBc = db.prepare(
+              'INSERT OR IGNORE INTO produto_codigos_barras (produto_id, codigo, descricao_embalagem) VALUES (?, ?, ?)'
+            );
+            for (const code of item.codigos_barras) {
+              insBc.run(item.id, code, '');
+            }
+
+            if (atualizarEstoque && Number(item.estoque_atual) !== Number(curr.estoque_atual)) {
+              const delta = Number((item.estoque_atual - curr.estoque_atual).toFixed(4));
+              db.prepare(
+                "UPDATE produtos SET estoque_atual = ?, atualizado_em = datetime('now', 'localtime') WHERE id = ?"
+              ).run(item.estoque_atual, item.id);
+              db.prepare(`
+                INSERT INTO movimentacoes_estoque
+                  (produto_id, tipo, quantidade_delta, saldo_anterior, saldo_posterior, referencia_tipo, referencia_id, motivo, usuario_id)
+                VALUES (?, 'AJUSTE_MANUAL', ?, ?, ?, 'AJUSTE', ?, 'Importação XLSX de Produtos', ?)
+              `).run(item.id, delta, curr.estoque_atual, item.estoque_atual, item.id, req.user!.id);
+              ajustesEstoque += 1;
+            }
+
+            atualizados += 1;
+          } else if (item.acao === 'NOVO') {
+            const initialStock = atualizarEstoque ? item.estoque_atual : 0;
+            const info = db
+              .prepare(`
+                INSERT INTO produtos (nome, descricao, categoria, unidade_padrao, estoque_atual, estoque_minimo, ativo)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+              `)
+              .run(
+                item.nome,
+                item.descricao,
+                item.categoria,
+                item.unidade_padrao.toUpperCase(),
+                initialStock,
+                item.estoque_minimo,
+                item.ativo ? 1 : 0
+              );
+            const newId = Number(info.lastInsertRowid);
+
+            const insBc = db.prepare(
+              'INSERT OR IGNORE INTO produto_codigos_barras (produto_id, codigo, descricao_embalagem) VALUES (?, ?, ?)'
+            );
+            for (const code of item.codigos_barras) {
+              insBc.run(newId, code, '');
+            }
+
+            if (atualizarEstoque && initialStock !== 0) {
+              db.prepare(`
+                INSERT INTO movimentacoes_estoque
+                  (produto_id, tipo, quantidade_delta, saldo_anterior, saldo_posterior, referencia_tipo, referencia_id, motivo, usuario_id)
+                VALUES (?, 'ENTRADA_MANUAL', ?, 0, ?, 'AJUSTE', ?, 'Importação XLSX de Produtos (Novo)', ?)
+              `).run(newId, initialStock, initialStock, newId, req.user!.id);
+              ajustesEstoque += 1;
+            }
+
+            criados += 1;
+          }
+        }
+      });
+
+      writeNdjsonEvent(res, {
+        type: 'progress',
+        processed: Math.min(offset + CHUNK_SIZE, allItems.length),
+        total: allItems.length,
+        atualizados,
+        criados,
+        ajustes_estoque: ajustesEstoque,
+      });
+
+      await sleepYield();
+    }
+
+    logAudit(req.user!.id, 'IMPORTAR_PRODUTOS_XLSX', 'produtos', null, {
+      atualizados,
+      criados,
+      ajustes_estoque: ajustesEstoque,
+      atualizar_estoque: atualizarEstoque,
+    });
+
+    if (!aborted) {
+      writeNdjsonEvent(res, {
+        type: 'done',
+        ok: true,
+        atualizados,
+        criados,
+        ajustes_estoque: ajustesEstoque,
+      });
+    }
+  } catch (err: unknown) {
+    writeNdjsonEvent(res, {
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Erro ao gravar produtos importados.',
+    });
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
 });
 
 router.get('/barcode/:code', (req, res) => {

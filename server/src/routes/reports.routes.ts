@@ -1,19 +1,21 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { z } from 'zod';
 import { getDb, logAudit, runTransaction } from '../config/db.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { buildExcelBuffer } from '../services/excelReportService.js';
-import { parseEntregasXlsx } from '../services/excelImportService.js';
+import { streamEntregasXlsx } from '../services/excelImportService.js';
+import {
+  cleanupTempFiles,
+  createDiskUploadSingle,
+  initNdjsonStream,
+  writeNdjsonEvent,
+} from '../services/importStreamService.js';
 import { findDuplicateOrSimilar, normalizeName } from '../services/nameSimilarity.js';
 
 const router = Router();
 router.use(requireAuth);
 
-const uploadXlsx = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
-});
+const uploadXlsx = createDiskUploadSingle('arquivo');
 
 function resolveDateRange(query: Record<string, unknown>): { inicio: string; fim: string; label: string } {
   const preset = String(query.preset || '');
@@ -360,56 +362,194 @@ router.get('/entregas/importacoes/:id', requireAdmin, (req, res) => {
   res.json(data);
 });
 
-router.post('/entregas/importacoes/upload', requireAdmin, uploadXlsx.single('arquivo'), async (req, res) => {
+router.post('/entregas/importacoes/upload', requireAdmin, uploadXlsx, async (req, res) => {
   if (!req.file) {
-    res.status(400).json({ error: 'Envie um arquivo .xlsx no molde do relatório exportado.' });
+    res.status(400).json({ error: 'Envie um arquivo .xlsx no molde do relatório exportado (máximo 60 MB).' });
     return;
   }
 
+  const filePath = req.file.path;
   try {
-    const { itens, avisos } = await parseEntregasXlsx(req.file.buffer);
-    const id = runTransaction((db) => {
-      const info = db
-        .prepare(`
-          INSERT INTO importacoes_entregas (nome_arquivo, status, baixar_estoque, usuario_id)
-          VALUES (?, 'PENDENTE', 0, ?)
-        `)
-        .run(req.file!.originalname, req.user!.id);
+    const allAvisos: string[] = [];
+    let impId = 0;
+    let totalItens = 0;
 
-      const impId = Number(info.lastInsertRowid);
-      const insertItem = db.prepare(`
-        INSERT INTO importacao_entrega_itens (
-          importacao_id, linha_origem, pedido_ref, data_entrega, status_entrega,
-          posto_nome, produto_nome, unidade, quantidade, separador_nome, recebido_por
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+    const db = getDb();
+    const info = db
+      .prepare(`
+        INSERT INTO importacoes_entregas (nome_arquivo, status, baixar_estoque, usuario_id)
+        VALUES (?, 'PENDENTE', 0, ?)
+      `)
+      .run(req.file.originalname, req.user!.id);
+    impId = Number(info.lastInsertRowid);
 
-      for (const it of itens) {
-        insertItem.run(
-          impId,
-          it.linha_origem,
-          it.pedido_ref,
-          it.data_entrega,
-          it.status_entrega,
-          it.posto_nome,
-          it.produto_nome,
-          it.unidade,
-          it.quantidade,
-          it.separador_nome,
-          it.recebido_por
-        );
+    try {
+      await streamEntregasXlsx(filePath, (batch, avisos) => {
+        allAvisos.push(...avisos);
+        runTransaction((tx) => {
+          const insertItem = tx.prepare(`
+            INSERT INTO importacao_entrega_itens (
+              importacao_id, linha_origem, pedido_ref, data_entrega, status_entrega,
+              posto_nome, produto_nome, unidade, quantidade, separador_nome, recebido_por
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const it of batch) {
+            insertItem.run(
+              impId,
+              it.linha_origem,
+              it.pedido_ref,
+              it.data_entrega,
+              it.status_entrega,
+              it.posto_nome,
+              it.produto_nome,
+              it.unidade,
+              it.quantidade,
+              it.separador_nome,
+              it.recebido_por
+            );
+            totalItens += 1;
+          }
+        });
+      });
+
+      if (totalItens === 0) {
+        throw new Error('Nenhuma linha de item encontrada na planilha abaixo do cabeçalho.');
       }
-      return impId;
-    });
+    } catch (innerErr) {
+      db.prepare('DELETE FROM importacoes_entregas WHERE id = ?').run(impId);
+      throw innerErr;
+    }
 
-    logAudit(req.user!.id, 'UPLOAD_IMPORTACAO_XLSX', 'importacoes_entregas', id, {
+    logAudit(req.user!.id, 'UPLOAD_IMPORTACAO_XLSX', 'importacoes_entregas', impId, {
       arquivo: req.file.originalname,
-      total_itens: itens.length,
+      total_itens: totalItens,
     });
 
-    res.status(201).json({ ok: true, id, avisos, importacao: getImportacaoCompleta(id) });
+    res.status(201).json({ ok: true, id: impId, avisos: allAvisos, importacao: getImportacaoCompleta(impId) });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao ler planilha XLSX.' });
+  } finally {
+    cleanupTempFiles([filePath]);
+  }
+});
+
+// Upload em Stream NDJSON (≤ 60 MB) enviando itens gradualmente para o modal de revisão
+router.post('/entregas/importacoes/upload-stream', requireAdmin, uploadXlsx, async (req, res) => {
+  if (!req.file) {
+    res.status(400).json({ error: 'Envie um arquivo .xlsx no molde do relatório exportado (máximo 60 MB).' });
+    return;
+  }
+
+  const filePath = req.file.path;
+  let aborted = false;
+  res.on('close', () => {
+    if (!res.writableEnded) aborted = true;
+  });
+
+  initNdjsonStream(res);
+
+  const db = getDb();
+  let impId = 0;
+  let totalItens = 0;
+
+  try {
+    const existingPostos = db
+      .prepare('SELECT id, nome FROM postos_servico')
+      .all() as Array<{ id: number; nome: string }>;
+    const existingProds = db
+      .prepare('SELECT id, nome FROM produtos')
+      .all() as Array<{ id: number; nome: string }>;
+    const prodNormSet = new Set(existingProds.map((p) => normalizeName(p.nome)));
+
+    const info = db
+      .prepare(`
+        INSERT INTO importacoes_entregas (nome_arquivo, status, baixar_estoque, usuario_id)
+        VALUES (?, 'PENDENTE', 0, ?)
+      `)
+      .run(req.file.originalname, req.user!.id);
+    impId = Number(info.lastInsertRowid);
+
+    writeNdjsonEvent(res, {
+      type: 'start',
+      id: impId,
+      nome_arquivo: req.file.originalname,
+      tamanho_bytes: req.file.size,
+    });
+
+    await streamEntregasXlsx(
+      filePath,
+      (batch, avisos, processed) => {
+        const enriched = runTransaction((tx) => {
+          const insertItem = tx.prepare(`
+            INSERT INTO importacao_entrega_itens (
+              importacao_id, linha_origem, pedido_ref, data_entrega, status_entrega,
+              posto_nome, produto_nome, unidade, quantidade, separador_nome, recebido_por
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          return batch.map((it) => {
+            const ins = insertItem.run(
+              impId,
+              it.linha_origem,
+              it.pedido_ref,
+              it.data_entrega,
+              it.status_entrega,
+              it.posto_nome,
+              it.produto_nome,
+              it.unidade,
+              it.quantidade,
+              it.separador_nome,
+              it.recebido_por
+            );
+            totalItens += 1;
+            const { exactDuplicate, similar } = findDuplicateOrSimilar(it.posto_nome, existingPostos);
+            return {
+              id: Number(ins.lastInsertRowid),
+              ...it,
+              posto_novo: !exactDuplicate,
+              posto_similares: exactDuplicate ? [] : similar.map((s) => s.nome),
+              produto_novo: !prodNormSet.has(normalizeName(it.produto_nome)),
+            };
+          });
+        });
+
+        writeNdjsonEvent(res, {
+          type: 'batch',
+          id: impId,
+          processed,
+          avisos,
+          itens: enriched,
+        });
+      },
+      { shouldAbort: () => aborted }
+    );
+
+    if (totalItens === 0) {
+      throw new Error('Nenhuma linha de item encontrada na planilha abaixo do cabeçalho.');
+    }
+
+    logAudit(req.user!.id, 'UPLOAD_IMPORTACAO_XLSX', 'importacoes_entregas', impId, {
+      arquivo: req.file.originalname,
+      total_itens: totalItens,
+    });
+
+    if (!aborted) {
+      writeNdjsonEvent(res, { type: 'done', id: impId, total_itens: totalItens });
+    }
+  } catch (err: unknown) {
+    if (impId && totalItens === 0) {
+      try {
+        db.prepare('DELETE FROM importacoes_entregas WHERE id = ?').run(impId);
+      } catch {
+        // ignore
+      }
+    }
+    writeNdjsonEvent(res, {
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Erro ao ler planilha XLSX em stream.',
+    });
+  } finally {
+    cleanupTempFiles([filePath]);
+    if (!res.writableEnded) res.end();
   }
 });
 

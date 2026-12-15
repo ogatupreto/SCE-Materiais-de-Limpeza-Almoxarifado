@@ -1,17 +1,21 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { z } from 'zod';
 import { getDb, logAudit, runTransaction } from '../config/db.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import {
+  cleanupTempFiles,
+  createDiskUploadArray,
+  initNdjsonStream,
+  readFileStreamUtf8,
+  sleepYield,
+  writeNdjsonEvent,
+} from '../services/importStreamService.js';
 import { importNfeXmlContent } from '../services/xmlWatcherService.js';
 
 const router = Router();
 router.use(requireAuth);
 
-const uploadXml = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
-});
+const uploadXml = createDiskUploadArray('xmls', 50);
 
 const confirmItemSchema = z.object({
   id: z.number().optional(),
@@ -146,35 +150,98 @@ router.get('/:id', (req, res) => {
   res.json(data);
 });
 
-router.post('/upload-xml', uploadXml.array('xmls', 20), (req, res) => {
+router.post('/upload-xml', uploadXml, async (req, res) => {
   const files = (req.files as Express.Multer.File[]) || [];
   if (files.length === 0) {
-    res.status(400).json({ error: 'Envie ao menos um arquivo .xml de NF-e.' });
+    res.status(400).json({ error: 'Envie ao menos um arquivo .xml de NF-e (máximo 60 MB).' });
     return;
   }
 
   const results: Array<{ arquivo: string; ok: boolean; id?: number; duplicated?: boolean; error?: string }> = [];
 
-  for (const file of files) {
-    try {
-      const xmlText = file.buffer.toString('utf8');
-      const imported = importNfeXmlContent(xmlText, file.originalname, req.user!.id);
-      if (!imported.duplicated) {
-        logAudit(req.user!.id, 'IMPORTAR_XML_NFE', 'entradas', imported.id, {
-          chave_acesso: imported.chave_acesso,
+  try {
+    for (const file of files) {
+      try {
+        const xmlText = await readFileStreamUtf8(file.path);
+        const imported = importNfeXmlContent(xmlText, file.originalname, req.user!.id);
+        if (!imported.duplicated) {
+          logAudit(req.user!.id, 'IMPORTAR_XML_NFE', 'entradas', imported.id, {
+            chave_acesso: imported.chave_acesso,
+          });
+        }
+        results.push({ arquivo: file.originalname, ok: true, id: imported.id, duplicated: imported.duplicated });
+      } catch (err) {
+        results.push({
+          arquivo: file.originalname,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Erro ao ler XML.',
         });
       }
-      results.push({ arquivo: file.originalname, ok: true, id: imported.id, duplicated: imported.duplicated });
-    } catch (err) {
-      results.push({
-        arquivo: file.originalname,
-        ok: false,
-        error: err instanceof Error ? err.message : 'Erro ao ler XML.',
-      });
+      await sleepYield();
     }
+
+    res.status(201).json({ results });
+  } finally {
+    cleanupTempFiles(files.map((f) => f.path));
+  }
+});
+
+// Upload gradual em Stream NDJSON (≤ 60 MB) para XMLs de NF-e
+router.post('/upload-xml-stream', uploadXml, async (req, res) => {
+  const files = (req.files as Express.Multer.File[]) || [];
+  if (files.length === 0) {
+    res.status(400).json({ error: 'Envie ao menos um arquivo .xml de NF-e (máximo 60 MB).' });
+    return;
   }
 
-  res.status(201).json({ results });
+  let aborted = false;
+  res.on('close', () => {
+    if (!res.writableEnded) aborted = true;
+  });
+
+  initNdjsonStream(res);
+
+  try {
+    writeNdjsonEvent(res, { type: 'start', total: files.length });
+
+    for (let i = 0; i < files.length; i++) {
+      if (aborted) break;
+      const file = files[i];
+      let itemResult: { arquivo: string; ok: boolean; id?: number; duplicated?: boolean; error?: string };
+      try {
+        const xmlText = await readFileStreamUtf8(file.path);
+        const imported = importNfeXmlContent(xmlText, file.originalname, req.user!.id);
+        if (!imported.duplicated) {
+          logAudit(req.user!.id, 'IMPORTAR_XML_NFE', 'entradas', imported.id, {
+            chave_acesso: imported.chave_acesso,
+          });
+        }
+        itemResult = { arquivo: file.originalname, ok: true, id: imported.id, duplicated: imported.duplicated };
+      } catch (err) {
+        itemResult = {
+          arquivo: file.originalname,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Erro ao ler XML.',
+        };
+      }
+
+      writeNdjsonEvent(res, {
+        type: 'item',
+        processed: i + 1,
+        total: files.length,
+        item: itemResult,
+      });
+
+      await sleepYield();
+    }
+
+    if (!aborted) {
+      writeNdjsonEvent(res, { type: 'done', total: files.length });
+    }
+  } finally {
+    cleanupTempFiles(files.map((f) => f.path));
+    if (!res.writableEnded) res.end();
+  }
 });
 
 router.post('/manual', requireAdmin, (req, res) => {

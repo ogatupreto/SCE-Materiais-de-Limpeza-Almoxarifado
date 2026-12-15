@@ -1,17 +1,21 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   FileSpreadsheet,
   FileUp,
+  Pause,
   Pencil,
+  Play,
   Plus,
   Printer,
   Save,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
+import { consumeNdjsonStream, MAX_IMPORT_BYTES } from '../lib/ndjsonStream';
 
 type Tab = 'entregas' | 'estoque' | 'kardex';
 
@@ -80,6 +84,10 @@ export function ReportsPage() {
   const [impMsg, setImpMsg] = useState('');
   const [impErr, setImpErr] = useState('');
   const [impBusy, setImpBusy] = useState(false);
+  const [impStreaming, setImpStreaming] = useState(false);
+  const [impPaused, setImpPaused] = useState(false);
+  const impPausedRef = useRef(false);
+  const impAbortRef = useRef<AbortController | null>(null);
 
   async function loadPostos() {
     try {
@@ -146,27 +154,78 @@ export function ReportsPage() {
 
   async function handleUploadXlsx(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setImpErr('');
     setImpMsg('');
+
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImpErr('Arquivo excede o limite máximo de 60 MB por importação em stream.');
+      return;
+    }
+
     setImpBusy(true);
+    setImpStreaming(true);
+    setImpPaused(false);
+    impPausedRef.current = false;
+
+    const ctrl = new AbortController();
+    impAbortRef.current = ctrl;
+
+    const fd = new FormData();
+    fd.append('arquivo', file);
+
     try {
-      const fd = new FormData();
-      fd.append('arquivo', file);
-      const res = await apiFetch<{ importacao: ImportacaoDetail; avisos?: string[] }>(
-        '/api/reports/entregas/importacoes/upload',
-        { method: 'POST', body: fd }
+      let createdId = 0;
+      await consumeNdjsonStream<{
+        type: string;
+        id?: number;
+        nome_arquivo?: string;
+        itens?: ImportacaoItemRow[];
+        error?: string;
+      }>(
+        '/api/reports/entregas/importacoes/upload-stream',
+        { method: 'POST', body: fd },
+        {
+          isPausedRef: impPausedRef,
+          signal: ctrl.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'start' && ev.id) {
+              createdId = ev.id;
+              setEditingImp({
+                id: ev.id,
+                nome_arquivo: ev.nome_arquivo || file.name,
+                status: 'PENDENTE',
+                baixar_estoque: false,
+                observacoes: '',
+                itens: [],
+              });
+            } else if (ev.type === 'batch' && ev.itens) {
+              setEditingImp((prev) =>
+                prev ? { ...prev, itens: [...prev.itens, ...ev.itens!] } : prev
+              );
+            } else if (ev.type === 'error') {
+              setImpErr(ev.error || 'Erro ao ler planilha XLSX em stream.');
+            }
+          },
+        }
       );
-      setEditingImp(res.importacao);
+
       await loadImportacoes();
-      setImpMsg(
-        `Planilha "${file.name}" carregada como pendência (#${res.importacao.id}). Revise item a item e salve o rascunho ou clique em Salvar Baixa.`
-      );
+      if (createdId) {
+        setImpMsg(
+          `Planilha "${file.name}" carregada gradualmente como pendência (#${createdId}). Revise item a item e salve o rascunho ou clique em Salvar Baixa.`
+        );
+      }
     } catch (ex) {
-      setImpErr(ex instanceof Error ? ex.message : 'Erro ao importar planilha XLSX.');
+      if (!(ex instanceof DOMException && ex.name === 'AbortError')) {
+        setImpErr(ex instanceof Error ? ex.message : 'Erro ao importar planilha XLSX.');
+      }
     } finally {
       setImpBusy(false);
-      e.target.value = '';
+      setImpStreaming(false);
+      impPausedRef.current = false;
+      setImpPaused(false);
     }
   }
 
@@ -591,16 +650,50 @@ export function ReportsPage() {
                   Revisar Importação Pendente #{editingImp.id} — {editingImp.nome_arquivo}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Edite item a item, salve como rascunho para continuar depois ou clique em <strong>Salvar Baixa</strong> quando tudo estiver conferido.
+                  {impStreaming
+                    ? impPaused
+                      ? `Leitura em stream pausada (${editingImp.itens.length} itens carregados) — clique em Retomar.`
+                      : `Carregando itens gradualmente em stream (${editingImp.itens.length} lidos)...`
+                    : 'Edite item a item, salve como rascunho para continuar depois ou clique em Salvar Baixa quando tudo estiver conferido.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={addImpRow}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <Plus className="h-3.5 w-3.5" /> Adicionar Linha
-              </button>
+              <div className="flex flex-wrap gap-2">
+                {impStreaming && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !impPaused;
+                        impPausedRef.current = next;
+                        setImpPaused(next);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                    >
+                      {impPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                      {impPaused ? 'Retomar' : 'Pausar'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        impPausedRef.current = false;
+                        setImpPaused(false);
+                        impAbortRef.current?.abort();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
+                    >
+                      <XCircle className="h-3.5 w-3.5" /> Cancelar
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={impStreaming}
+                  onClick={addImpRow}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Adicionar Linha
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-auto">

@@ -1,6 +1,23 @@
-import React, { useEffect, useState } from 'react';
-import { Camera, Package, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  CheckCircle2,
+  FileSpreadsheet,
+  FileUp,
+  Grid3x3,
+  LayoutGrid,
+  List,
+  Package,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Square,
+  XCircle,
+} from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { consumeNdjsonStream, MAX_IMPORT_BYTES } from '../lib/ndjsonStream';
 import { useAuth } from '../context/AuthContext';
 
 interface Product {
@@ -16,13 +33,51 @@ interface Product {
   codigos_barras: Array<{ codigo: string; descricao_embalagem: string }>;
 }
 
+type ViewMode = 'details' | 'small' | 'medium' | 'large';
+const VIEW_MODE_STORAGE_KEY = 'sce_products_view_mode';
+
+interface ImportPreviewItem {
+  linha_origem: number;
+  id: number | null;
+  acao: 'ATUALIZAR' | 'NOVO' | 'ERRO';
+  erro: string;
+  nome_atual: string;
+  estoque_atual_servidor: number | null;
+  nome: string;
+  descricao: string;
+  categoria: string;
+  unidade_padrao: string;
+  estoque_atual: number;
+  estoque_minimo: number;
+  codigos_barras: string[];
+  ativo: boolean;
+}
+
+function loadSavedViewMode(): ViewMode {
+  try {
+    const v = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (v === 'details' || v === 'small' || v === 'medium' || v === 'large') return v;
+  } catch {
+    // ignore
+  }
+  return 'medium';
+}
+
 export function ProductsPage() {
   const { user } = useAuth();
+  const isAdmin = user?.tier === 'ADMIN';
+
   const [products, setProducts] = useState<Product[]>([]);
   const [q, setQ] = useState('');
+  const [viewMode, setViewMode] = useState<ViewMode>(loadSavedViewMode);
+  const [pageMsg, setPageMsg] = useState('');
+  const [pageErr, setPageErr] = useState('');
+
+  // Modal criar/editar produto
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [nome, setNome] = useState('');
+  const [descricao, setDescricao] = useState('');
   const [categoria, setCategoria] = useState('Limpeza');
   const [unidade, setUnidade] = useState('UN');
   const [minimo, setMinimo] = useState('0');
@@ -34,6 +89,29 @@ export function ProductsPage() {
   const [ajusteProd, setAjusteProd] = useState<Product | null>(null);
   const [novoSaldo, setNovoSaldo] = useState('');
   const [motivoAjuste, setMotivoAjuste] = useState('');
+
+  // Modal Importação XLSX em Stream (≤ 60 MB, gradual + pausável)
+  const [impOpen, setImpOpen] = useState(false);
+  const [impFileName, setImpFileName] = useState('');
+  const [impStreaming, setImpStreaming] = useState(false);
+  const [impConfirming, setImpConfirming] = useState(false);
+  const [impPaused, setImpPaused] = useState(false);
+  const [impItems, setImpItems] = useState<ImportPreviewItem[]>([]);
+  const [impResumo, setImpResumo] = useState({ total: 0, atualizar: 0, novos: 0, erros: 0 });
+  const [impAtualizarEstoque, setImpAtualizarEstoque] = useState(false);
+  const [impSaveProgress, setImpSaveProgress] = useState<{ processed: number; total: number } | null>(null);
+  const [impError, setImpError] = useState('');
+  const isPausedRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  function changeViewMode(mode: ViewMode) {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore
+    }
+  }
 
   async function load() {
     const list = await apiFetch<Product[]>(`/api/products?q=${encodeURIComponent(q)}&ativo=all`);
@@ -47,6 +125,7 @@ export function ProductsPage() {
   function openNew() {
     setEditing(null);
     setNome('');
+    setDescricao('');
     setCategoria('Limpeza');
     setUnidade('UN');
     setMinimo('0');
@@ -59,6 +138,7 @@ export function ProductsPage() {
   function openEdit(p: Product) {
     setEditing(p);
     setNome(p.nome);
+    setDescricao(p.descricao || '');
     setCategoria(p.categoria || 'Limpeza');
     setUnidade(p.unidade_padrao);
     setMinimo(String(p.estoque_minimo));
@@ -81,6 +161,7 @@ export function ProductsPage() {
       let id = editing?.id;
       const body = {
         nome,
+        descricao,
         categoria,
         unidade_padrao: unidade,
         estoque_minimo: Number(minimo) || 0,
@@ -120,90 +201,468 @@ export function ProductsPage() {
     await load();
   }
 
+  function togglePauseStream() {
+    const next = !impPaused;
+    isPausedRef.current = next;
+    setImpPaused(next);
+  }
+
+  function cancelStream() {
+    isPausedRef.current = false;
+    setImpPaused(false);
+    abortRef.current?.abort();
+    setImpStreaming(false);
+    setImpConfirming(false);
+  }
+
+  async function handleImportFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setPageErr('');
+    setPageMsg('');
+    if (file.size > MAX_IMPORT_BYTES) {
+      setPageErr('Arquivo excede o limite máximo de 60 MB por importação em stream.');
+      return;
+    }
+
+    setImpFileName(file.name);
+    setImpItems([]);
+    setImpResumo({ total: 0, atualizar: 0, novos: 0, erros: 0 });
+    setImpAtualizarEstoque(false);
+    setImpSaveProgress(null);
+    setImpError('');
+    setImpPaused(false);
+    isPausedRef.current = false;
+    setImpOpen(true);
+    setImpStreaming(true);
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    const fd = new FormData();
+    fd.append('arquivo', file);
+
+    try {
+      await consumeNdjsonStream<{
+        type: string;
+        resumo?: { total: number; atualizar: number; novos: number; erros: number };
+        itens?: ImportPreviewItem[];
+        error?: string;
+      }>(
+        '/api/products/import/preview-stream',
+        { method: 'POST', body: fd },
+        {
+          isPausedRef,
+          signal: ctrl.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'batch' && ev.itens) {
+              setImpItems((prev) => [...prev, ...ev.itens!]);
+              if (ev.resumo) setImpResumo(ev.resumo);
+            } else if (ev.type === 'done' && ev.resumo) {
+              setImpResumo(ev.resumo);
+            } else if (ev.type === 'error') {
+              setImpError(ev.error || 'Erro ao processar planilha.');
+            }
+          },
+        }
+      );
+    } catch (ex) {
+      if (!(ex instanceof DOMException && ex.name === 'AbortError')) {
+        setImpError(ex instanceof Error ? ex.message : 'Erro durante a leitura em stream.');
+      }
+    } finally {
+      setImpStreaming(false);
+    }
+  }
+
+  async function handleConfirmImport() {
+    const validItems = impItems.filter((i) => i.acao !== 'ERRO');
+    if (validItems.length === 0) return;
+
+    setImpError('');
+    setImpConfirming(true);
+    setImpPaused(false);
+    isPausedRef.current = false;
+    setImpSaveProgress({ processed: 0, total: validItems.length });
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    try {
+      let summaryMsg = '';
+      await consumeNdjsonStream<{
+        type: string;
+        processed?: number;
+        total?: number;
+        atualizados?: number;
+        criados?: number;
+        ajustes_estoque?: number;
+        error?: string;
+      }>(
+        '/api/products/import/confirm-stream',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            atualizar_estoque: impAtualizarEstoque,
+            itens: validItems.map((i) => ({
+              id: i.id,
+              acao: i.acao,
+              nome: i.nome,
+              descricao: i.descricao,
+              categoria: i.categoria,
+              unidade_padrao: i.unidade_padrao,
+              estoque_atual: i.estoque_atual,
+              estoque_minimo: i.estoque_minimo,
+              codigos_barras: i.codigos_barras,
+              ativo: i.ativo,
+            })),
+          }),
+        },
+        {
+          isPausedRef,
+          signal: ctrl.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'progress') {
+              setImpSaveProgress({ processed: ev.processed || 0, total: ev.total || validItems.length });
+            } else if (ev.type === 'done') {
+              summaryMsg = `Importação concluída: ${ev.atualizados || 0} atualizado(s), ${ev.criados || 0} novo(s)${
+                ev.ajustes_estoque ? `, ${ev.ajustes_estoque} ajuste(s) de estoque no Kardex` : ''
+              }.`;
+            } else if (ev.type === 'error') {
+              setImpError(ev.error || 'Erro ao confirmar importação.');
+            }
+          },
+        }
+      );
+
+      if (summaryMsg) {
+        setImpOpen(false);
+        setPageMsg(summaryMsg);
+        await load();
+      }
+    } catch (ex) {
+      if (!(ex instanceof DOMException && ex.name === 'AbortError')) {
+        setImpError(ex instanceof Error ? ex.message : 'Erro ao gravar importação.');
+      }
+    } finally {
+      setImpConfirming(false);
+    }
+  }
+
+  function stockBadgeClass(p: Product) {
+    if (p.estoque_atual < 0) return 'bg-red-100 text-red-700';
+    if (p.estoque_minimo > 0 && p.estoque_atual <= p.estoque_minimo) return 'bg-amber-100 text-amber-800';
+    return 'bg-emerald-100 text-emerald-700';
+  }
+
+  const exportUrl = `/api/products/export/xlsx?q=${encodeURIComponent(q)}&ativo=all`;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Produtos</h2>
-          <p className="text-sm text-slate-500">Catálogo de materiais de limpeza com fotos e códigos de barras.</p>
+          <h2 className="text-2xl font-bold text-slate-900">Produtos ({products.length})</h2>
+          <p className="text-sm text-slate-500">
+            Catálogo de materiais de limpeza com identificador único (#ID), fotos, códigos e exportação/importação XLSX.
+          </p>
         </div>
-        <button
-          onClick={openNew}
-          className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+        <div className="flex flex-wrap gap-2">
+          <a
+            href={exportUrl}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <FileSpreadsheet className="h-4 w-4 text-emerald-600" /> Exportar XLSX
+          </a>
+          {isAdmin && (
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700">
+              <FileUp className="h-4 w-4" /> Importar XLSX
+              <input type="file" accept=".xlsx" onChange={handleImportFileSelected} className="hidden" />
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={openNew}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+          >
+            <Plus className="h-4 w-4" /> Novo Produto
+          </button>
+        </div>
+      </div>
+
+      {pageErr && (
+        <div role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">
+          {pageErr}
+        </div>
+      )}
+      {pageMsg && <div className="rounded-lg bg-emerald-50 p-3 text-sm font-medium text-emerald-800">{pageMsg}</div>}
+
+      {/* Barra de Busca + Seletor de 4 Modos de Visualização (estilo Windows) */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="absolute top-3 left-3 h-4 w-4 text-slate-400" />
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Buscar por nome, categoria ou código de barras..."
+            className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pr-3 pl-9 text-sm"
+          />
+        </div>
+
+        <div
+          role="group"
+          aria-label="Modo de visualização"
+          className="inline-flex rounded-lg border border-slate-200 bg-white p-1 text-xs font-semibold shadow-2xs"
         >
-          <Plus className="h-4 w-4" /> Novo Produto
-        </button>
+          {(
+            [
+              ['details', 'Detalhes', List],
+              ['small', 'Ícones Pequenos', Grid3x3],
+              ['medium', 'Ícones Médios', LayoutGrid],
+              ['large', 'Ícones Grandes', Square],
+            ] as const
+          ).map(([mode, label, Icon]) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={viewMode === mode}
+              onClick={() => changeViewMode(mode)}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 transition ${
+                viewMode === mode ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+              title={label}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{label}</span>
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="relative">
-        <Search className="absolute top-3 left-3 h-4 w-4 text-slate-400" />
-        <input
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="Buscar por nome, categoria ou código de barras..."
-          className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pr-3 pl-9 text-sm"
-        />
-      </div>
+      {/* MODO 1: DETALHES (Tabela) */}
+      {viewMode === 'details' && (
+        <div data-testid="products-view-details" className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 uppercase">
+              <tr>
+                <th className="px-3 py-2.5">ID</th>
+                <th className="px-3 py-2.5">Material</th>
+                <th className="px-3 py-2.5">Categoria</th>
+                <th className="px-3 py-2.5">UN</th>
+                <th className="px-3 py-2.5 text-right">Saldo</th>
+                <th className="px-3 py-2.5 text-right">Mín.</th>
+                <th className="px-3 py-2.5">Códigos</th>
+                <th className="px-3 py-2.5 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {products.map((p) => (
+                <tr key={p.id} className="hover:bg-slate-50">
+                  <td className="px-3 py-2 font-mono font-bold text-slate-500">#{p.id}</td>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center gap-2.5">
+                      {p.foto_path ? (
+                        <img src={p.foto_path} alt={p.nome} className="h-8 w-8 rounded object-cover" />
+                      ) : (
+                        <div className="flex h-8 w-8 items-center justify-center rounded bg-slate-100 text-slate-400">
+                          <Package className="h-4 w-4" />
+                        </div>
+                      )}
+                      <div>
+                        <p className="font-semibold text-slate-900">{p.nome}</p>
+                        {p.descricao && <p className="text-[11px] text-slate-500">{p.descricao}</p>}
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-slate-600">{p.categoria}</td>
+                  <td className="px-3 py-2">{p.unidade_padrao}</td>
+                  <td className="px-3 py-2 text-right">
+                    <span className={`rounded-full px-2 py-0.5 font-bold ${stockBadgeClass(p)}`}>
+                      {p.estoque_atual}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-right text-slate-500">{p.estoque_minimo}</td>
+                  <td className="px-3 py-2 font-mono text-[11px] text-slate-500">
+                    {p.codigos_barras.map((c) => c.codigo).join(', ') || '-'}
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    <div className="inline-flex gap-2">
+                      <button type="button" onClick={() => openEdit(p)} className="font-medium text-blue-600 hover:underline">
+                        Editar
+                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAjusteProd(p);
+                            setNovoSaldo(String(p.estoque_atual));
+                          }}
+                          className="font-medium text-amber-700 hover:underline"
+                        >
+                          Saldo
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-        {products.map((p) => (
-          <div key={p.id} className="flex gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
-            {p.foto_path ? (
-              <img src={p.foto_path} alt={p.nome} className="h-16 w-16 shrink-0 rounded-lg object-cover" />
-            ) : (
-              <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-400">
-                <Package className="h-7 w-7" />
-              </div>
-            )}
-            <div className="min-w-0 flex-1">
-              <p className="truncate font-semibold text-slate-900">{p.nome}</p>
-              <p className="text-xs text-slate-500">
-                {p.categoria} · Mín: {p.estoque_minimo} {p.unidade_padrao}
-              </p>
-              <div className="mt-1.5 flex items-center gap-2">
-                <span
-                  className={`rounded-full px-2 py-0.5 text-xs font-bold ${
-                    p.estoque_atual < 0
-                      ? 'bg-red-100 text-red-700'
-                      : p.estoque_minimo > 0 && p.estoque_atual <= p.estoque_minimo
-                        ? 'bg-amber-100 text-amber-800'
-                        : 'bg-emerald-100 text-emerald-700'
-                  }`}
-                >
-                  Saldo: {p.estoque_atual} {p.unidade_padrao}
+      {/* MODO 2: ÍCONES PEQUENOS */}
+      {viewMode === 'small' && (
+        <div
+          data-testid="products-view-small"
+          className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5"
+        >
+          {products.map((p) => (
+            <div
+              key={p.id}
+              onClick={() => openEdit(p)}
+              className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white p-2 hover:border-emerald-400"
+            >
+              {p.foto_path ? (
+                <img src={p.foto_path} alt={p.nome} className="h-9 w-9 shrink-0 rounded object-cover" />
+              ) : (
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-slate-100 text-slate-400">
+                  <Package className="h-4 w-4" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-semibold text-slate-900">
+                  <span className="mr-1 font-mono text-[10px] text-slate-400">#{p.id}</span>
+                  {p.nome}
+                </p>
+                <span className={`mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold ${stockBadgeClass(p)}`}>
+                  {p.estoque_atual} {p.unidade_padrao}
                 </span>
-                <span className="text-[11px] text-slate-400">
-                  {p.codigos_barras.length} cód.
-                </span>
-              </div>
-              <div className="mt-2 flex gap-2">
-                <button
-                  onClick={() => openEdit(p)}
-                  className="text-xs font-medium text-blue-600 hover:underline"
-                >
-                  Editar / Foto
-                </button>
-                {user?.tier === 'ADMIN' && (
-                  <button
-                    onClick={() => {
-                      setAjusteProd(p);
-                      setNovoSaldo(String(p.estoque_atual));
-                    }}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline"
-                  >
-                    <SlidersHorizontal className="h-3 w-3" /> Ajustar Saldo
-                  </button>
-                )}
               </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
+      {/* MODO 3: ÍCONES MÉDIOS */}
+      {viewMode === 'medium' && (
+        <div
+          data-testid="products-view-medium"
+          className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
+        >
+          {products.map((p) => (
+            <div key={p.id} className="flex gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-2xs">
+              {p.foto_path ? (
+                <img src={p.foto_path} alt={p.nome} className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+              ) : (
+                <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-400">
+                  <Package className="h-7 w-7" />
+                </div>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600">
+                    #{p.id}
+                  </span>
+                  <p className="truncate font-semibold text-slate-900">{p.nome}</p>
+                </div>
+                <p className="text-xs text-slate-500">
+                  {p.categoria} · Mín: {p.estoque_minimo} {p.unidade_padrao}
+                </p>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${stockBadgeClass(p)}`}>
+                    Saldo: {p.estoque_atual} {p.unidade_padrao}
+                  </span>
+                  <span className="text-[11px] text-slate-400">{p.codigos_barras.length} cód.</span>
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(p)}
+                    className="text-xs font-medium text-blue-600 hover:underline"
+                  >
+                    Editar / Foto
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAjusteProd(p);
+                        setNovoSaldo(String(p.estoque_atual));
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-700 hover:underline"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" /> Ajustar Saldo
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* MODO 4: ÍCONES GRANDES */}
+      {viewMode === 'large' && (
+        <div
+          data-testid="products-view-large"
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+        >
+          {products.map((p) => (
+            <div key={p.id} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+              <div className="relative h-44 w-full bg-slate-100">
+                {p.foto_path ? (
+                  <img src={p.foto_path} alt={p.nome} className="h-full w-full object-cover" />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-slate-300">
+                    <Package className="h-16 w-16" />
+                  </div>
+                )}
+                <span className="absolute top-2 left-2 rounded-md bg-slate-900/80 px-2 py-0.5 font-mono text-xs font-bold text-white">
+                  #{p.id}
+                </span>
+                <span
+                  className={`absolute top-2 right-2 rounded-full px-2.5 py-0.5 text-xs font-bold shadow-xs ${stockBadgeClass(p)}`}
+                >
+                  {p.estoque_atual} {p.unidade_padrao}
+                </span>
+              </div>
+              <div className="p-3.5">
+                <h3 className="truncate text-sm font-bold text-slate-900">{p.nome}</h3>
+                <p className="mt-0.5 truncate text-xs text-slate-500">
+                  {p.descricao || p.categoria} · Mín: {p.estoque_minimo} {p.unidade_padrao}
+                </p>
+                <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs">
+                  <button type="button" onClick={() => openEdit(p)} className="font-semibold text-blue-600 hover:underline">
+                    Editar / Foto
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAjusteProd(p);
+                        setNovoSaldo(String(p.estoque_atual));
+                      }}
+                      className="inline-flex items-center gap-1 font-semibold text-amber-700 hover:underline"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" /> Ajustar Saldo
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Modal Criar / Editar Produto */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6 shadow-xl">
-            <h3 className="mb-4 text-lg font-bold">{editing ? 'Editar Produto' : 'Novo Produto'}</h3>
+            <h3 className="mb-4 text-lg font-bold">
+              {editing ? `Editar Produto #${editing.id}` : 'Novo Produto'}
+            </h3>
             <form onSubmit={handleSave} className="space-y-3">
               {error && <div className="rounded-lg bg-red-50 p-2.5 text-xs text-red-700">{error}</div>}
               <div>
@@ -212,6 +671,15 @@ export function ProductsPage() {
                   required
                   value={nome}
                   onChange={(e) => setNome(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-700">Descrição</label>
+                <input
+                  value={descricao}
+                  onChange={(e) => setDescricao(e.target.value)}
+                  placeholder="Opcional..."
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
@@ -254,7 +722,7 @@ export function ProductsPage() {
                   value={barcodesText}
                   onChange={(e) => setBarcodesText(e.target.value)}
                   placeholder="7891024130001"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
                 />
               </div>
               <div>
@@ -289,12 +757,13 @@ export function ProductsPage() {
         </div>
       )}
 
+      {/* Modal Ajuste Manual */}
       {ajusteProd && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
             <h3 className="mb-1 text-lg font-bold">Ajuste Manual de Estoque</h3>
             <p className="mb-4 text-xs text-slate-500">
-              {ajusteProd.nome} (Saldo atual: {ajusteProd.estoque_atual} {ajusteProd.unidade_padrao})
+              #{ajusteProd.id} — {ajusteProd.nome} (Saldo atual: {ajusteProd.estoque_atual} {ajusteProd.unidade_padrao})
             </p>
             <form onSubmit={handleAjuste} className="space-y-3">
               <div>
@@ -335,6 +804,148 @@ export function ProductsPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Importação XLSX em Stream (≤ 60 MB, exibição gradual + Pausar/Retomar/Cancelar) */}
+      {impOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3">
+          <div className="flex max-h-[92vh] w-full max-w-5xl flex-col rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  Importar Produtos (Stream ≤ 60 MB) — {impFileName}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {impStreaming
+                    ? impPaused
+                      ? 'Leitura pausada — clique em Retomar para continuar recebendo os itens.'
+                      : 'Lendo itens gradualmente em stream para manter o sistema leve...'
+                    : impConfirming
+                      ? `Gravando no banco em lotes graduais (${impSaveProgress?.processed ?? 0}/${impSaveProgress?.total ?? 0})...`
+                      : 'Conferência concluída. Revise as ações (ATUALIZAR por ID vs NOVO) antes de confirmar.'}
+                </p>
+              </div>
+              {(impStreaming || impConfirming) && (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={togglePauseStream}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                  >
+                    {impPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                    {impPaused ? 'Retomar' : 'Pausar'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cancelStream}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Cancelar
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {impError && (
+              <div role="alert" className="mb-3 rounded-lg bg-red-50 p-2.5 text-xs text-red-700">
+                {impError}
+              </div>
+            )}
+
+            {/* Resumo ao vivo */}
+            <div className="mb-3 grid grid-cols-4 gap-2 text-center text-xs">
+              <div className="rounded-lg bg-slate-100 p-2">
+                <p className="text-slate-500">Lidos</p>
+                <p className="text-base font-bold text-slate-900">{impResumo.total}</p>
+              </div>
+              <div className="rounded-lg bg-blue-50 p-2">
+                <p className="text-blue-700">Atualizações (ID)</p>
+                <p className="text-base font-bold text-blue-800">{impResumo.atualizar}</p>
+              </div>
+              <div className="rounded-lg bg-emerald-50 p-2">
+                <p className="text-emerald-700">Novos Produtos</p>
+                <p className="text-base font-bold text-emerald-800">{impResumo.novos}</p>
+              </div>
+              <div className="rounded-lg bg-red-50 p-2">
+                <p className="text-red-700">Erros</p>
+                <p className="text-base font-bold text-red-800">{impResumo.erros}</p>
+              </div>
+            </div>
+
+            {/* Tabela gradual */}
+            <div className="flex-1 overflow-auto rounded-lg border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-slate-100 text-[11px] uppercase">
+                  <tr>
+                    <th className="px-2.5 py-2">Ação</th>
+                    <th className="px-2.5 py-2">ID</th>
+                    <th className="px-2.5 py-2">Nome</th>
+                    <th className="px-2.5 py-2">Categoria</th>
+                    <th className="px-2.5 py-2">UN</th>
+                    <th className="px-2.5 py-2 text-right">Est. Planilha</th>
+                    <th className="px-2.5 py-2">Observação</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {impItems.map((it, idx) => (
+                    <tr key={idx}>
+                      <td className="px-2.5 py-1.5">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            it.acao === 'ATUALIZAR'
+                              ? 'bg-blue-100 text-blue-800'
+                              : it.acao === 'NOVO'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-red-100 text-red-700'
+                          }`}
+                        >
+                          {it.acao}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono">{it.id ? `#${it.id}` : 'Novo'}</td>
+                      <td className="px-2.5 py-1.5 font-medium">{it.nome}</td>
+                      <td className="px-2.5 py-1.5 text-slate-600">{it.categoria}</td>
+                      <td className="px-2.5 py-1.5">{it.unidade_padrao}</td>
+                      <td className="px-2.5 py-1.5 text-right">{it.estoque_atual}</td>
+                      <td className="px-2.5 py-1.5 text-[11px] text-red-600">{it.erro || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={impAtualizarEstoque}
+                  disabled={impStreaming || impConfirming}
+                  onChange={(e) => setImpAtualizarEstoque(e.target.checked)}
+                />
+                Também atualizar Estoque Atual (gera ajuste no Kardex)
+              </label>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={impStreaming || impConfirming}
+                  onClick={() => setImpOpen(false)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50"
+                >
+                  Fechar
+                </button>
+                <button
+                  type="button"
+                  disabled={impStreaming || impConfirming || impResumo.atualizar + impResumo.novos === 0}
+                  onClick={() => void handleConfirmImport()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" /> Confirmar Importação ({impResumo.atualizar + impResumo.novos})
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

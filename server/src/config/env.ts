@@ -26,6 +26,7 @@ const xmlWatchDir = ensureDir(resolveFromRoot(process.env.XML_WATCH_DIR, 'data/x
 const xmlProcessedDir = ensureDir(path.join(xmlWatchDir, 'processados'));
 const pdfOutputDir = ensureDir(resolveFromRoot(process.env.PDF_OUTPUT_DIR, 'data/pdfs-entregas'));
 const backupDir = ensureDir(resolveFromRoot(process.env.BACKUP_DIR, 'data/backups'));
+const tmpImportsDir = ensureDir(path.join(dataDir, 'tmp-imports'));
 
 function loadOrGenerateSecret(): string {
   if (process.env.APP_SECRET && process.env.APP_SECRET.trim().length >= 32) {
@@ -58,6 +59,7 @@ export const env = {
   xmlProcessedDir,
   pdfOutputDir,
   backupDir,
+  tmpImportsDir,
   defaultPrinter: process.env.DEFAULT_PRINTER || '',
   sessionIdleMinutes: Math.max(1, Number(process.env.SESSION_IDLE_MINUTES || 15)),
   clientDistDir: path.join(rootDir, 'client', 'dist'),

@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, FileUp, Pencil, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, FileUp, Pause, Pencil, Play, Trash2, XCircle } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { consumeNdjsonStream, MAX_IMPORT_BYTES } from '../lib/ndjsonStream';
 import { useAuth } from '../context/AuthContext';
 
 interface EntradaRow {
@@ -43,6 +44,17 @@ export function EntradasPage() {
   const [delModal, setDelModal] = useState<EntradaRow | null>(null);
   const [motivoDel, setMotivoDel] = useState('');
 
+  // Modal progresso gradual em Stream (XMLs NF-e ≤ 60 MB)
+  const [xmlStreamOpen, setXmlStreamOpen] = useState(false);
+  const [xmlStreaming, setXmlStreaming] = useState(false);
+  const [xmlPaused, setXmlPaused] = useState(false);
+  const [xmlTotal, setXmlTotal] = useState(0);
+  const [xmlItems, setXmlItems] = useState<
+    Array<{ arquivo: string; ok: boolean; id?: number; duplicated?: boolean; error?: string }>
+  >([]);
+  const xmlPausedRef = useRef(false);
+  const xmlAbortRef = useRef<AbortController | null>(null);
+
   async function load() {
     setRows(await apiFetch<EntradaRow[]>('/api/entradas'));
   }
@@ -53,24 +65,64 @@ export function EntradasPage() {
 
   async function handleXmlUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files;
+    e.target.value = '';
     if (!files?.length) return;
     setErr('');
     setMsg('');
+
+    const fileArr = Array.from(files);
+    const totalSize = fileArr.reduce((acc, f) => acc + f.size, 0);
+    if (totalSize > MAX_IMPORT_BYTES) {
+      setErr('Soma dos XMLs excede o limite máximo de 60 MB por importação em stream.');
+      return;
+    }
+
     const fd = new FormData();
-    for (const f of Array.from(files)) fd.append('xmls', f);
+    for (const f of fileArr) fd.append('xmls', f);
+
+    setXmlItems([]);
+    setXmlTotal(fileArr.length);
+    setXmlPaused(false);
+    xmlPausedRef.current = false;
+    setXmlStreamOpen(true);
+    setXmlStreaming(true);
+
+    const ctrl = new AbortController();
+    xmlAbortRef.current = ctrl;
+
     try {
-      const res = await apiFetch<{ results: Array<{ arquivo: string; ok: boolean; duplicated?: boolean; error?: string }> }>(
-        '/api/entradas/upload-xml',
-        { method: 'POST', body: fd }
+      const collected: Array<{ arquivo: string; ok: boolean; duplicated?: boolean; error?: string }> = [];
+      await consumeNdjsonStream<{
+        type: string;
+        total?: number;
+        item?: { arquivo: string; ok: boolean; id?: number; duplicated?: boolean; error?: string };
+      }>(
+        '/api/entradas/upload-xml-stream',
+        { method: 'POST', body: fd },
+        {
+          isPausedRef: xmlPausedRef,
+          signal: ctrl.signal,
+          onEvent: (ev) => {
+            if (ev.type === 'item' && ev.item) {
+              collected.push(ev.item);
+              setXmlItems((prev) => [...prev, ev.item!]);
+            }
+          },
+        }
       );
-      const okCount = res.results.filter((r) => r.ok && !r.duplicated).length;
-      const dupCount = res.results.filter((r) => r.duplicated).length;
-      setMsg(`Upload concluído: ${okCount} nova(s) NF-e(s) importada(s), ${dupCount} duplicada(s).`);
+      const okCount = collected.filter((r) => r.ok && !r.duplicated).length;
+      const dupCount = collected.filter((r) => r.duplicated).length;
+      setMsg(`Upload em stream concluído: ${okCount} nova(s) NF-e(s) importada(s), ${dupCount} duplicada(s).`);
       await load();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : 'Erro ao importar XML.');
+      if (!(ex instanceof DOMException && ex.name === 'AbortError')) {
+        setErr(ex instanceof Error ? ex.message : 'Erro ao importar XML.');
+      }
+    } finally {
+      setXmlStreaming(false);
+      xmlPausedRef.current = false;
+      setXmlPaused(false);
     }
-    e.target.value = '';
   }
 
   async function openCriticalEdit(id: number) {
@@ -297,6 +349,80 @@ export function EntradasPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Stream Gradual de XMLs NF-e */}
+      {xmlStreamOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl bg-white p-5 shadow-xl">
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Importação de XMLs NF-e (Stream ≤ 60 MB)</h3>
+                <p className="text-xs text-slate-500">
+                  Processados: {xmlItems.length} de {xmlTotal}
+                  {xmlPaused ? ' (Pausado)' : ''}
+                </p>
+              </div>
+              {xmlStreaming && (
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !xmlPaused;
+                      xmlPausedRef.current = next;
+                      setXmlPaused(next);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950"
+                  >
+                    {xmlPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                    {xmlPaused ? 'Retomar' : 'Pausar'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      xmlPausedRef.current = false;
+                      setXmlPaused(false);
+                      xmlAbortRef.current?.abort();
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-xs font-bold text-white"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Cancelar
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 space-y-1.5 overflow-auto text-xs">
+              {xmlItems.map((it, idx) => (
+                <div key={idx} className="flex items-center justify-between rounded-lg border border-slate-200 p-2">
+                  <span className="truncate font-medium text-slate-800">{it.arquivo}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      !it.ok
+                        ? 'bg-red-100 text-red-700'
+                        : it.duplicated
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {!it.ok ? it.error || 'Erro' : it.duplicated ? 'Duplicada' : `Importada #${it.id}`}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-3 flex justify-end border-t border-slate-200 pt-2">
+              <button
+                type="button"
+                disabled={xmlStreaming}
+                onClick={() => setXmlStreamOpen(false)}
+                className="rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                Fechar
+              </button>
+            </div>
           </div>
         </div>
       )}
