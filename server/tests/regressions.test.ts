@@ -99,4 +99,39 @@ describe('Suíte de Regressão — Backend', () => {
       expect(res.headers['cache-control']).toContain('no-store');
     }
   });
+
+  /**
+   * REG-005: Requisitos de PWA instalável (manifest.webmanifest, ícones 192/512 e sw.js).
+   * Causa raiz: index.html apontava para /client/public/manifest.webmanifest (que caía no
+   * fallback HTML do SPA) e os ícones tinham sido colocados em dist/assets (sobrescritos no build).
+   */
+  it('REG-005: serve manifest.webmanifest válido (application/manifest+json), ícones PNG 192/512 e sw.js corretamente', async () => {
+    const htmlRes = await request(app).get('/');
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.text).toContain('href="/manifest.webmanifest"');
+    expect(htmlRes.text).not.toContain('/client/public/');
+
+    const manRes = await request(app).get('/manifest.webmanifest');
+    expect(manRes.status).toBe(200);
+    expect(manRes.headers['content-type']).toContain('application/manifest+json');
+    const manifest = JSON.parse(manRes.text) as {
+      start_url: string;
+      display: string;
+      icons: Array<{ src: string; sizes: string; type: string }>;
+    };
+    expect(manifest.start_url).toBe('/');
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.icons.some((i) => i.sizes === '192x192')).toBe(true);
+    expect(manifest.icons.some((i) => i.sizes === '512x512')).toBe(true);
+
+    for (const icon of manifest.icons) {
+      const iconRes = await request(app).get(icon.src);
+      expect(iconRes.status).toBe(200);
+      expect(iconRes.headers['content-type']).toContain('image/png');
+    }
+
+    const swRes = await request(app).get('/sw.js');
+    expect(swRes.status).toBe(200);
+    expect(swRes.headers['cache-control']).toContain('no-store');
+  });
 });

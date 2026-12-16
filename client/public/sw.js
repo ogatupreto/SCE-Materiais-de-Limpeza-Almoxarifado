@@ -1,10 +1,18 @@
-const CACHE_NAME = 'sce-almoxarifado-shell-v1';
+const CACHE_NAME = 'sce-almoxarifado-shell-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(['/', '/index.html', '/manifest.webmanifest']))
+      .then((cache) =>
+        cache.addAll([
+          '/',
+          '/index.html',
+          '/manifest.webmanifest',
+          '/icons/icon-192x192.png',
+          '/icons/icon-512x512.png',
+        ])
+      )
       .catch(() => {})
   );
   self.skipWaiting();
@@ -47,9 +55,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Assets compilados (/assets/*) e fotos de produtos (/uploads/produtos/*):
-  // Cache-First com atualização em background
-  if (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/uploads/produtos/')) {
+  // Assets compilados (/assets/*), ícones PWA (/icons/*) e fotos de produtos (/uploads/produtos/*)
+  if (
+    url.pathname.startsWith('/assets/') ||
+    url.pathname.startsWith('/icons/') ||
+    url.pathname.startsWith('/uploads/produtos/')
+  ) {
     event.respondWith(
       caches.match(req).then((cached) => {
         const netPromise = fetch(req)
