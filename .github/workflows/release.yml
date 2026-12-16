@@ -53,7 +53,7 @@ jobs:
           cp package.json release_stage/
           cp client/package.json client/package-lock.json release_stage/client/
           cp server/package.json server/package-lock.json release_stage/server/
-          cp -r client/dis release_stage/client/dist
+          cp -r client/dist release_stage/client/dist
           cp -r server/dist release_stage/server/dist
           cp -r scripts release_stage/scripts
 
