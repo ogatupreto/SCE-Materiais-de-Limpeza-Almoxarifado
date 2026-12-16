@@ -1,0 +1,85 @@
+name: Build & Publish Release
+
+on: 
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+        
+      - name: Instalar Dependências
+        run: |
+          npm --prefix server ci
+          npm --prefix client ci
+      
+      - name: Build de Produção
+        run: npm run build
+
+      - name: Executar testes automatizados
+        run: npm test
+
+      - name: Verificar necessidade de rebuild e gerar pacote ZIP
+        id: pkg
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
+
+          REQUIRES_REBUILD="false"
+          if [ -n "$PREV_TAG" ]; then
+            if git diff --name-only "$PREV_TAG" "$TAG" | grep -E '(^|/)package(-lock)?\.json$' > /dev/null; then
+              REQUIRES_REBUILD="true"
+            fi
+          fi
+
+          mkdir -p release_stage/client release_stage/server
+          cp package.json release_stage/
+          cp client/package.json client/package-lock.json release_stage/client/
+          cp server/package.json server/package-lock.json release_stage/server/
+          cp -r client/dis release_stage/client/dist
+          cp -r server/dist release_stage/server/dist
+          cp -r scripts release_stage/scripts
+
+          ZIP_NAME="sce-release-${TAG}.zip"
+          (cd release_stage && zip -r "../${ZIP_NAME}" .)
+
+          SHA256=$(sha256sum "${ZIP_NAME}" | awk '{print $1}')
+          PUBLISHED_AI=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          cat <<EOF > release-meta.json
+          {
+            "version": "${VERSION}",
+            "tag": "${TAG}",
+            "zip_name": "${ZIP_NAME}",
+            "requires_rebuild": ${REQUIRES_REBUILD},
+            "sha256": "${SHA256}",
+            "published_at": "${PUBLISHED_AT}"
+          }
+          EOF
+
+          echo "zip_name${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+        
+      - name: Publicar Github Release
+        uses: softprops/action-gh-release@v2
+        with: 
+          generate_release_notes: true
+          files: |
+            ${{ steps.pkg.outputs.zip_name }}
+            release-meta.json
