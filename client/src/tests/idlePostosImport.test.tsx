@@ -79,9 +79,18 @@ describe('Inatividade 15 min, PostosPage (duplicidade/similares) e ReportsPage (
     expect(localStorage.getItem('sce_picking_draft_v1')).toContain('posto_id');
   });
 
-  it('PostosPage exibe postos criados, bloqueia duplicidade normalizada e exibe aviso amarelo para nomes parecidos', async () => {
+  it('PostosPage exibe postos criados, alterna os 4 modos de visualização, bloqueia duplicidade normalizada e exibe aviso amarelo para nomes parecidos', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (String(input).includes('/api/postos')) {
+      const url = String(input);
+      if (url.includes('/api/auth/me')) {
+        return new Response(
+          JSON.stringify({
+            user: { id: 1, nome: 'Admin', tier: 'ADMIN', nick: 'admin', precisa_trocar_senha: 0 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/postos')) {
         return new Response(
           JSON.stringify([
             {
@@ -105,10 +114,33 @@ describe('Inatividade 15 min, PostosPage (duplicidade/similares) e ReportsPage (
       });
     });
 
-    render(<PostosPage />);
+    render(
+      <AuthProvider>
+        <PostosPage />
+      </AuthProvider>
+    );
 
     await waitFor(() => expect(screen.getByText('Postos Cadastrados (1)')).toBeInTheDocument());
     expect(screen.getByText('BASE')).toBeInTheDocument();
+    expect(screen.getByText(/Exportar XLSX/i)).toBeInTheDocument();
+    expect(screen.getByText(/Importar XLSX/i)).toBeInTheDocument();
+
+    // Alterna os 4 modos de visualização e valida localStorage
+    fireEvent.click(screen.getByRole('button', { name: /Detalhes/i }));
+    expect(screen.getByTestId('postos-view-details')).toBeInTheDocument();
+    expect(localStorage.getItem('sce_postos_view_mode')).toBe('details');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ícones Pequenos/i }));
+    expect(screen.getByTestId('postos-view-small')).toBeInTheDocument();
+    expect(localStorage.getItem('sce_postos_view_mode')).toBe('small');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ícones Grandes/i }));
+    expect(screen.getByTestId('postos-view-large')).toBeInTheDocument();
+    expect(localStorage.getItem('sce_postos_view_mode')).toBe('large');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ícones Médios/i }));
+    expect(screen.getByTestId('postos-view-medium')).toBeInTheDocument();
+    expect(localStorage.getItem('sce_postos_view_mode')).toBe('medium');
 
     const nomeInput = screen.getByPlaceholderText(/Nome do Posto/i);
 

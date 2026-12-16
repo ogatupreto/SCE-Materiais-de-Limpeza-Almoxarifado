@@ -325,7 +325,8 @@ const inventarioLoteSchema = z.object({
         novo_produto: z
           .object({
             nome: z.string().trim().min(2),
-            descricao: z.string().optional().default(''),
+            tipo_material: z.string().optional().default(''),
+            tipo_material_id: z.coerce.number().int().positive().nullable().optional(),
             categoria: z.string().optional().default('Geral'),
             unidade_padrao: z.string().trim().min(1).default('UN'),
             estoque_minimo: z.coerce.number().min(0).default(0),
@@ -343,7 +344,8 @@ const inventarioLoteSchema = z.object({
         atualizar_produto: z
           .object({
             nome: z.string().trim().min(2).optional(),
-            descricao: z.string().optional(),
+            tipo_material: z.string().optional(),
+            tipo_material_id: z.coerce.number().int().positive().nullable().optional(),
             categoria: z.string().optional(),
             unidade_padrao: z.string().trim().min(1).optional(),
             estoque_minimo: z.coerce.number().min(0).optional(),
@@ -434,14 +436,28 @@ router.post('/inventario-lote', (req, res) => {
           }
 
           if (!prodId) {
+            let tipoId: number | null = item.novo_produto.tipo_material_id ?? null;
+            let tipoNome = (item.novo_produto.tipo_material || '').trim();
+            if (tipoId) {
+              const tRow = db.prepare('SELECT id, nome FROM tipos_material WHERE id = ?').get(tipoId) as
+                | { id: number; nome: string }
+                | undefined;
+              if (tRow) {
+                tipoId = tRow.id;
+                tipoNome = tRow.nome;
+              } else {
+                tipoId = null;
+              }
+            }
             const pInfo = db
               .prepare(`
-                INSERT INTO produtos (nome, descricao, categoria, unidade_padrao, estoque_minimo, ativo)
-                VALUES (?, ?, ?, ?, ?, 1)
+                INSERT INTO produtos (nome, tipo_material, tipo_material_id, categoria, unidade_padrao, estoque_minimo, ativo)
+                VALUES (?, ?, ?, ?, ?, ?, 1)
               `)
               .run(
                 item.novo_produto.nome,
-                item.novo_produto.descricao,
+                tipoNome,
+                tipoId,
                 item.novo_produto.categoria,
                 item.novo_produto.unidade_padrao.toUpperCase(),
                 item.novo_produto.estoque_minimo
@@ -465,14 +481,27 @@ router.post('/inventario-lote', (req, res) => {
         if (item.atualizar_produto) {
           const up = item.atualizar_produto;
           const fields: string[] = [];
-          const vals: (string | number)[] = [];
+          const vals: (string | number | null)[] = [];
           if (up.nome !== undefined) {
             fields.push('nome = ?');
             vals.push(up.nome);
           }
-          if (up.descricao !== undefined) {
-            fields.push('descricao = ?');
-            vals.push(up.descricao);
+          if (up.tipo_material_id !== undefined || up.tipo_material !== undefined) {
+            let tipoId: number | null = up.tipo_material_id ?? null;
+            let tipoNome = (up.tipo_material || '').trim();
+            if (tipoId) {
+              const tRow = db.prepare('SELECT id, nome FROM tipos_material WHERE id = ?').get(tipoId) as
+                | { id: number; nome: string }
+                | undefined;
+              if (tRow) {
+                tipoId = tRow.id;
+                tipoNome = tRow.nome;
+              } else {
+                tipoId = null;
+              }
+            }
+            fields.push('tipo_material = ?', 'tipo_material_id = ?');
+            vals.push(tipoNome, tipoId);
           }
           if (up.categoria !== undefined) {
             fields.push('categoria = ?');

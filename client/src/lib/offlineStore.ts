@@ -3,7 +3,8 @@ import { idbDelete, idbGet, idbSet } from './idb';
 export interface CachedProduct {
   id: number;
   nome: string;
-  descricao?: string;
+  tipo_material?: string;
+  tipo_material_id?: number | null;
   categoria?: string;
   unidade_padrao: string;
   estoque_atual: number;
@@ -33,7 +34,8 @@ export interface InventarioDraftItem {
   is_new?: boolean;
   is_edited?: boolean;
   nome: string;
-  descricao: string;
+  tipo_material: string;
+  tipo_material_id?: number | null;
   categoria: string;
   unidade_padrao: string;
   estoque_minimo: number;

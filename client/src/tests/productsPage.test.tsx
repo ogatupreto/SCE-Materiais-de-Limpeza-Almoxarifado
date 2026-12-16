@@ -24,12 +24,34 @@ describe('ProductsPage (4 modos de visualização + Export/Import Stream) & ndjs
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
       }
+      if (url.includes('/api/tipos-material')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 7,
+              nome: 'Água Sanitária 5L',
+              estoque_minimo: 10,
+              unidade_padrao: 'GL',
+              ativo: true,
+              total_produtos: 1,
+              estoque_total: 14,
+              abaixo_minimo: false,
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify([
           {
             id: 42,
             nome: 'Água Sanitária 5L',
-            descricao: 'Galão reforçado',
+            tipo_material: 'Água Sanitária 5L',
+            tipo_material_id: 7,
+            tipo_estoque_minimo: 10,
+            tipo_unidade_padrao: 'GL',
+            tipo_estoque_total: 14,
+            tipo_abaixo_minimo: false,
             categoria: 'Limpeza',
             unidade_padrao: 'GL',
             estoque_atual: 14,
@@ -53,6 +75,19 @@ describe('ProductsPage (4 modos de visualização + Export/Import Stream) & ndjs
     expect(screen.getByText('#42')).toBeInTheDocument();
     expect(screen.getByText(/Exportar XLSX/i)).toBeInTheDocument();
     expect(screen.getByText(/Importar XLSX/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Configurar Tipos/i })).toBeInTheDocument();
+
+    // Abre modal Configurar Tipos e valida listagem
+    fireEvent.click(screen.getByRole('button', { name: /Configurar Tipos/i }));
+    expect(screen.getByText(/Configurar Tipos de Material/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Fechar modal de tipos/i }));
+
+    // Abre modal Novo Produto e valida lista suspensa Tipo de Material
+    fireEvent.click(screen.getByRole('button', { name: /Novo Produto/i }));
+    const tipoSelect = screen.getByLabelText(/Tipo de Material/i) as HTMLSelectElement;
+    expect(tipoSelect.tagName).toBe('SELECT');
+    expect(tipoSelect.options.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByRole('button', { name: /Cancelar/i }));
 
     // Detalhes
     fireEvent.click(screen.getByRole('button', { name: /Detalhes/i }));

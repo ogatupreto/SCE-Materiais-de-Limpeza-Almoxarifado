@@ -1,29 +1,52 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   FileSpreadsheet,
   FileUp,
   Grid3x3,
+  Layers,
   LayoutGrid,
   List,
   Package,
   Pause,
+  Pencil,
   Play,
   Plus,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Square,
+  Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { findDuplicateOrSimilar } from '../lib/nameSimilarity';
 import { consumeNdjsonStream, MAX_IMPORT_BYTES } from '../lib/ndjsonStream';
 import { useAuth } from '../context/AuthContext';
+
+interface TipoMaterial {
+  id: number;
+  nome: string;
+  estoque_minimo: number;
+  unidade_padrao: string;
+  ativo: boolean;
+  total_produtos: number;
+  estoque_total: number;
+  abaixo_minimo: boolean;
+}
 
 interface Product {
   id: number;
   nome: string;
-  descricao: string;
+  tipo_material: string;
+  tipo_material_id: number | null;
+  tipo_estoque_minimo?: number;
+  tipo_unidade_padrao?: string;
+  tipo_estoque_total?: number;
+  tipo_abaixo_minimo?: boolean;
   categoria: string;
   unidade_padrao: string;
   estoque_atual: number;
@@ -43,8 +66,9 @@ interface ImportPreviewItem {
   erro: string;
   nome_atual: string;
   estoque_atual_servidor: number | null;
+  novo_tipo?: boolean;
   nome: string;
-  descricao: string;
+  tipo_material: string;
   categoria: string;
   unidade_padrao: string;
   estoque_atual: number;
@@ -68,6 +92,7 @@ export function ProductsPage() {
   const isAdmin = user?.tier === 'ADMIN';
 
   const [products, setProducts] = useState<Product[]>([]);
+  const [tipos, setTipos] = useState<TipoMaterial[]>([]);
   const [q, setQ] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>(loadSavedViewMode);
   const [pageMsg, setPageMsg] = useState('');
@@ -77,13 +102,22 @@ export function ProductsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [nome, setNome] = useState('');
-  const [descricao, setDescricao] = useState('');
+  const [tipoMaterialId, setTipoMaterialId] = useState<string>('');
   const [categoria, setCategoria] = useState('Limpeza');
   const [unidade, setUnidade] = useState('UN');
   const [minimo, setMinimo] = useState('0');
   const [barcodesText, setBarcodesText] = useState('');
   const [fotoFile, setFotoFile] = useState<File | null>(null);
   const [error, setError] = useState('');
+
+  // Modal Configurar Tipos de Material (CRUD Admin)
+  const [tiposModalOpen, setTiposModalOpen] = useState(false);
+  const [novoTipoNome, setNovoTipoNome] = useState('');
+  const [novoTipoMinimo, setNovoTipoMinimo] = useState('0');
+  const [novoTipoUnidade, setNovoTipoUnidade] = useState('UN');
+  const [editingTipo, setEditingTipo] = useState<TipoMaterial | null>(null);
+  const [tipoMsg, setTipoMsg] = useState('');
+  const [tipoErr, setTipoErr] = useState('');
 
   // Modal ajuste manual (Admin)
   const [ajusteProd, setAjusteProd] = useState<Product | null>(null);
@@ -97,7 +131,7 @@ export function ProductsPage() {
   const [impConfirming, setImpConfirming] = useState(false);
   const [impPaused, setImpPaused] = useState(false);
   const [impItems, setImpItems] = useState<ImportPreviewItem[]>([]);
-  const [impResumo, setImpResumo] = useState({ total: 0, atualizar: 0, novos: 0, erros: 0 });
+  const [impResumo, setImpResumo] = useState({ total: 0, atualizar: 0, novos: 0, erros: 0, novos_tipos: 0 });
   const [impAtualizarEstoque, setImpAtualizarEstoque] = useState(false);
   const [impSaveProgress, setImpSaveProgress] = useState<{ processed: number; total: number } | null>(null);
   const [impError, setImpError] = useState('');
@@ -118,14 +152,113 @@ export function ProductsPage() {
     setProducts(list);
   }
 
+  async function loadTipos() {
+    try {
+      const list = await apiFetch<TipoMaterial[]>('/api/tipos-material?ativo=all');
+      setTipos(Array.isArray(list) ? list : []);
+    } catch {
+      // ignore
+    }
+  }
+
   useEffect(() => {
     void load();
   }, [q]);
 
+  useEffect(() => {
+    void loadTipos();
+  }, []);
+
+  const createTipoCheck = useMemo(() => findDuplicateOrSimilar(novoTipoNome, tipos), [novoTipoNome, tipos]);
+  const editTipoCheck = useMemo(
+    () => (editingTipo ? findDuplicateOrSimilar(editingTipo.nome, tipos, editingTipo.id) : { exactDuplicate: null, similar: [] }),
+    [editingTipo, tipos]
+  );
+
+  const selectedTipoObj = useMemo(
+    () => (tipoMaterialId ? tipos.find((t) => String(t.id) === tipoMaterialId) || null : null),
+    [tipoMaterialId, tipos]
+  );
+
+  async function handleCreateTipo(e: React.FormEvent) {
+    e.preventDefault();
+    setTipoErr('');
+    setTipoMsg('');
+    if (createTipoCheck.exactDuplicate) {
+      setTipoErr(`Já existe um tipo cadastrado com este nome ("${createTipoCheck.exactDuplicate.nome}").`);
+      return;
+    }
+    try {
+      await apiFetch('/api/tipos-material', {
+        method: 'POST',
+        body: JSON.stringify({
+          nome: novoTipoNome,
+          estoque_minimo: Number(novoTipoMinimo) || 0,
+          unidade_padrao: novoTipoUnidade || 'UN',
+        }),
+      });
+      setNovoTipoNome('');
+      setNovoTipoMinimo('0');
+      setNovoTipoUnidade('UN');
+      setTipoMsg('Tipo de Material cadastrado com sucesso!');
+      await Promise.all([loadTipos(), load()]);
+    } catch (err) {
+      setTipoErr(err instanceof Error ? err.message : 'Erro ao cadastrar tipo de material.');
+    }
+  }
+
+  async function handleUpdateTipo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingTipo) return;
+    setTipoErr('');
+    setTipoMsg('');
+    if (editTipoCheck.exactDuplicate) {
+      setTipoErr(`Já existe outro tipo com este nome ("${editTipoCheck.exactDuplicate.nome}").`);
+      return;
+    }
+    try {
+      await apiFetch(`/api/tipos-material/${editingTipo.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          nome: editingTipo.nome,
+          estoque_minimo: Number(editingTipo.estoque_minimo) || 0,
+          unidade_padrao: editingTipo.unidade_padrao || 'UN',
+          ativo: editingTipo.ativo,
+        }),
+      });
+      setEditingTipo(null);
+      setTipoMsg('Tipo de Material atualizado com sucesso!');
+      await Promise.all([loadTipos(), load()]);
+    } catch (err) {
+      setTipoErr(err instanceof Error ? err.message : 'Erro ao atualizar tipo de material.');
+    }
+  }
+
+  async function handleReactivateTipo(t: TipoMaterial) {
+    setTipoErr('');
+    setTipoMsg('');
+    await apiFetch(`/api/tipos-material/${t.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ ativo: true }),
+    });
+    setTipoMsg(`Tipo "${t.nome}" reativado!`);
+    await Promise.all([loadTipos(), load()]);
+  }
+
+  async function handleDeleteTipo(t: TipoMaterial) {
+    if (!confirm(`Deseja excluir/inativar o tipo "${t.nome}"?`)) return;
+    setTipoErr('');
+    setTipoMsg('');
+    const res = await apiFetch<{ message?: string }>(`/api/tipos-material/${t.id}`, { method: 'DELETE' });
+    setTipoMsg(res.message || 'Tipo removido com sucesso.');
+    if (editingTipo?.id === t.id) setEditingTipo(null);
+    await Promise.all([loadTipos(), load()]);
+  }
+
   function openNew() {
     setEditing(null);
     setNome('');
-    setDescricao('');
+    setTipoMaterialId('');
     setCategoria('Limpeza');
     setUnidade('UN');
     setMinimo('0');
@@ -138,7 +271,7 @@ export function ProductsPage() {
   function openEdit(p: Product) {
     setEditing(p);
     setNome(p.nome);
-    setDescricao(p.descricao || '');
+    setTipoMaterialId(p.tipo_material_id ? String(p.tipo_material_id) : '');
     setCategoria(p.categoria || 'Limpeza');
     setUnidade(p.unidade_padrao);
     setMinimo(String(p.estoque_minimo));
@@ -159,9 +292,11 @@ export function ProductsPage() {
 
     try {
       let id = editing?.id;
+      const chosenTipo = tipoMaterialId ? tipos.find((t) => String(t.id) === tipoMaterialId) : null;
       const body = {
         nome,
-        descricao,
+        tipo_material_id: chosenTipo ? chosenTipo.id : null,
+        tipo_material: chosenTipo ? chosenTipo.nome : '',
         categoria,
         unidade_padrao: unidade,
         estoque_minimo: Number(minimo) || 0,
@@ -183,7 +318,7 @@ export function ProductsPage() {
         await apiFetch(`/api/products/${id}/foto`, { method: 'POST', body: fd });
       }
       setModalOpen(false);
-      await load();
+      await Promise.all([load(), loadTipos()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar produto.');
     }
@@ -198,7 +333,7 @@ export function ProductsPage() {
     });
     setAjusteProd(null);
     setMotivoAjuste('');
-    await load();
+    await Promise.all([load(), loadTipos()]);
   }
 
   function togglePauseStream() {
@@ -229,7 +364,7 @@ export function ProductsPage() {
 
     setImpFileName(file.name);
     setImpItems([]);
-    setImpResumo({ total: 0, atualizar: 0, novos: 0, erros: 0 });
+    setImpResumo({ total: 0, atualizar: 0, novos: 0, erros: 0, novos_tipos: 0 });
     setImpAtualizarEstoque(false);
     setImpSaveProgress(null);
     setImpError('');
@@ -247,7 +382,7 @@ export function ProductsPage() {
     try {
       await consumeNdjsonStream<{
         type: string;
-        resumo?: { total: number; atualizar: number; novos: number; erros: number };
+        resumo?: { total: number; atualizar: number; novos: number; erros: number; novos_tipos?: number };
         itens?: ImportPreviewItem[];
         error?: string;
       }>(
@@ -259,9 +394,9 @@ export function ProductsPage() {
           onEvent: (ev) => {
             if (ev.type === 'batch' && ev.itens) {
               setImpItems((prev) => [...prev, ...ev.itens!]);
-              if (ev.resumo) setImpResumo(ev.resumo);
+              if (ev.resumo) setImpResumo({ ...ev.resumo, novos_tipos: ev.resumo.novos_tipos || 0 });
             } else if (ev.type === 'done' && ev.resumo) {
-              setImpResumo(ev.resumo);
+              setImpResumo({ ...ev.resumo, novos_tipos: ev.resumo.novos_tipos || 0 });
             } else if (ev.type === 'error') {
               setImpError(ev.error || 'Erro ao processar planilha.');
             }
@@ -310,7 +445,7 @@ export function ProductsPage() {
               id: i.id,
               acao: i.acao,
               nome: i.nome,
-              descricao: i.descricao,
+              tipo_material: i.tipo_material,
               categoria: i.categoria,
               unidade_padrao: i.unidade_padrao,
               estoque_atual: i.estoque_atual,
@@ -340,7 +475,7 @@ export function ProductsPage() {
       if (summaryMsg) {
         setImpOpen(false);
         setPageMsg(summaryMsg);
-        await load();
+        await Promise.all([load(), loadTipos()]);
       }
     } catch (ex) {
       if (!(ex instanceof DOMException && ex.name === 'AbortError')) {
@@ -353,7 +488,10 @@ export function ProductsPage() {
 
   function stockBadgeClass(p: Product) {
     if (p.estoque_atual < 0) return 'bg-red-100 text-red-700';
-    if (p.estoque_minimo > 0 && p.estoque_atual <= p.estoque_minimo) return 'bg-amber-100 text-amber-800';
+    if (p.tipo_material_id && (p.tipo_estoque_minimo || 0) > 0) {
+      return p.tipo_abaixo_minimo ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700';
+    }
+    if (p.estoque_minimo > 0 && p.estoque_atual < p.estoque_minimo) return 'bg-amber-100 text-amber-800';
     return 'bg-emerald-100 text-emerald-700';
   }
 
@@ -375,6 +513,21 @@ export function ProductsPage() {
           >
             <FileSpreadsheet className="h-4 w-4 text-emerald-600" /> Exportar XLSX
           </a>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setTipoErr('');
+                setTipoMsg('');
+                setEditingTipo(null);
+                setTiposModalOpen(true);
+                void loadTipos();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-sm font-semibold text-indigo-800 hover:bg-indigo-100"
+            >
+              <Layers className="h-4 w-4" /> Configurar Tipos
+            </button>
+          )}
           {isAdmin && (
             <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700">
               <FileUp className="h-4 w-4" /> Importar XLSX
@@ -405,7 +558,7 @@ export function ProductsPage() {
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="Buscar por nome, categoria ou código de barras..."
+            placeholder="Buscar por nome, tipo de material, categoria ou código de barras..."
             className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pr-3 pl-9 text-sm"
           />
         </div>
@@ -471,7 +624,14 @@ export function ProductsPage() {
                       )}
                       <div>
                         <p className="font-semibold text-slate-900">{p.nome}</p>
-                        {p.descricao && <p className="text-[11px] text-slate-500">{p.descricao}</p>}
+                        {p.tipo_material && (
+                          <p className="text-[11px] font-medium text-indigo-700">
+                            Tipo: {p.tipo_material}
+                            {(p.tipo_estoque_minimo || 0) > 0
+                              ? ` (Grupo: ${p.tipo_estoque_total ?? 0}/${p.tipo_estoque_minimo} ${p.tipo_unidade_padrao || p.unidade_padrao})`
+                              : ''}
+                          </p>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -568,7 +728,11 @@ export function ProductsPage() {
                   <p className="truncate font-semibold text-slate-900">{p.nome}</p>
                 </div>
                 <p className="text-xs text-slate-500">
-                  {p.categoria} · Mín: {p.estoque_minimo} {p.unidade_padrao}
+                  {p.tipo_material ? `${p.tipo_material} · ` : ''}
+                  {p.categoria} ·{' '}
+                  {p.tipo_material_id && (p.tipo_estoque_minimo || 0) > 0
+                    ? `Mín. Tipo: ${p.tipo_estoque_total ?? 0}/${p.tipo_estoque_minimo} ${p.tipo_unidade_padrao || p.unidade_padrao}`
+                    : `Mín: ${p.estoque_minimo} ${p.unidade_padrao}`}
                 </p>
                 <div className="mt-1.5 flex items-center gap-2">
                   <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${stockBadgeClass(p)}`}>
@@ -631,7 +795,10 @@ export function ProductsPage() {
               <div className="p-3.5">
                 <h3 className="truncate text-sm font-bold text-slate-900">{p.nome}</h3>
                 <p className="mt-0.5 truncate text-xs text-slate-500">
-                  {p.descricao || p.categoria} · Mín: {p.estoque_minimo} {p.unidade_padrao}
+                  {p.tipo_material || p.categoria} ·{' '}
+                  {p.tipo_material_id && (p.tipo_estoque_minimo || 0) > 0
+                    ? `Mín. Tipo: ${p.tipo_estoque_total ?? 0}/${p.tipo_estoque_minimo} ${p.tipo_unidade_padrao || p.unidade_padrao}`
+                    : `Mín: ${p.estoque_minimo} ${p.unidade_padrao}`}
                 </p>
                 <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs">
                   <button type="button" onClick={() => openEdit(p)} className="font-semibold text-blue-600 hover:underline">
@@ -675,13 +842,31 @@ export function ProductsPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">Descrição</label>
-                <input
-                  value={descricao}
-                  onChange={(e) => setDescricao(e.target.value)}
-                  placeholder="Opcional..."
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
+                <label className="mb-1 block text-xs font-medium text-slate-700">Tipo de Material</label>
+                <select
+                  aria-label="Tipo de Material"
+                  value={tipoMaterialId}
+                  onChange={(e) => setTipoMaterialId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Sem tipo (controle individual)</option>
+                  {tipos
+                    .filter((t) => t.ativo || String(t.id) === tipoMaterialId)
+                    .map((t) => (
+                      <option key={t.id} value={String(t.id)}>
+                        {t.nome}
+                        {t.estoque_minimo > 0 ? ` — Mín. Grupo: ${t.estoque_minimo} ${t.unidade_padrao}` : ''}
+                        {!t.ativo ? ' (Inativo)' : ''}
+                      </option>
+                    ))}
+                </select>
+                {selectedTipoObj && selectedTipoObj.estoque_minimo > 0 && (
+                  <p className="mt-1 rounded-md bg-indigo-50 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800">
+                    Estoque mínimo controlado coletivamente pelo tipo <strong>{selectedTipoObj.nome}</strong> (Mínimo do
+                    grupo: {selectedTipoObj.estoque_minimo} {selectedTipoObj.unidade_padrao}; Atual no grupo:{' '}
+                    {selectedTipoObj.estoque_total}).
+                  </p>
+                )}
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <div>
@@ -855,7 +1040,7 @@ export function ProductsPage() {
             )}
 
             {/* Resumo ao vivo */}
-            <div className="mb-3 grid grid-cols-4 gap-2 text-center text-xs">
+            <div className="mb-3 grid grid-cols-2 gap-2 text-center text-xs sm:grid-cols-5">
               <div className="rounded-lg bg-slate-100 p-2">
                 <p className="text-slate-500">Lidos</p>
                 <p className="text-base font-bold text-slate-900">{impResumo.total}</p>
@@ -867,6 +1052,10 @@ export function ProductsPage() {
               <div className="rounded-lg bg-emerald-50 p-2">
                 <p className="text-emerald-700">Novos Produtos</p>
                 <p className="text-base font-bold text-emerald-800">{impResumo.novos}</p>
+              </div>
+              <div className="rounded-lg bg-indigo-50 p-2">
+                <p className="text-indigo-700">Novos Tipos</p>
+                <p className="text-base font-bold text-indigo-800">{impResumo.novos_tipos}</p>
               </div>
               <div className="rounded-lg bg-red-50 p-2">
                 <p className="text-red-700">Erros</p>
@@ -882,7 +1071,7 @@ export function ProductsPage() {
                     <th className="px-2.5 py-2">Ação</th>
                     <th className="px-2.5 py-2">ID</th>
                     <th className="px-2.5 py-2">Nome</th>
-                    <th className="px-2.5 py-2">Categoria</th>
+                    <th className="px-2.5 py-2">Tipo de Material</th>
                     <th className="px-2.5 py-2">UN</th>
                     <th className="px-2.5 py-2 text-right">Est. Planilha</th>
                     <th className="px-2.5 py-2">Observação</th>
@@ -906,7 +1095,16 @@ export function ProductsPage() {
                       </td>
                       <td className="px-2.5 py-1.5 font-mono">{it.id ? `#${it.id}` : 'Novo'}</td>
                       <td className="px-2.5 py-1.5 font-medium">{it.nome}</td>
-                      <td className="px-2.5 py-1.5 text-slate-600">{it.categoria}</td>
+                      <td className="px-2.5 py-1.5 text-slate-600">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span>{it.tipo_material || '-'}</span>
+                          {it.novo_tipo && (
+                            <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                              Novo Tipo
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-2.5 py-1.5">{it.unidade_padrao}</td>
                       <td className="px-2.5 py-1.5 text-right">{it.estoque_atual}</td>
                       <td className="px-2.5 py-1.5 text-[11px] text-red-600">{it.erro || '-'}</td>
@@ -945,6 +1143,239 @@ export function ProductsPage() {
                   <CheckCircle2 className="h-4 w-4" /> Confirmar Importação ({impResumo.atualizar + impResumo.novos})
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Modal Configurar Tipos de Material (CRUD Admin) */}
+      {tiposModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-3">
+          <div className="flex max-h-[92vh] w-full max-w-3xl flex-col rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">Configurar Tipos de Material</h3>
+                <p className="text-xs text-slate-500">
+                  Agrupe produtos equivalentes sob o mesmo tipo para controlar o estoque mínimo consolidado do grupo.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setTiposModalOpen(false);
+                  setEditingTipo(null);
+                }}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                aria-label="Fechar modal de tipos"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {tipoMsg && <div className="mb-3 rounded-lg bg-emerald-50 p-2.5 text-xs font-medium text-emerald-800">{tipoMsg}</div>}
+            {tipoErr && (
+              <div role="alert" className="mb-3 rounded-lg bg-red-50 p-2.5 text-xs font-medium text-red-700">
+                {tipoErr}
+              </div>
+            )}
+
+            {/* Formulário de Novo Tipo */}
+            <form
+              onSubmit={handleCreateTipo}
+              className="mb-4 grid grid-cols-1 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 sm:grid-cols-6"
+            >
+              <div className="col-span-full text-[11px] font-bold text-slate-600 uppercase">Novo Tipo de Material</div>
+
+              {createTipoCheck.exactDuplicate && (
+                <div className="col-span-full flex items-center gap-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  Já existe um tipo com o nome &quot;{createTipoCheck.exactDuplicate.nome}&quot;.
+                </div>
+              )}
+              {!createTipoCheck.exactDuplicate && createTipoCheck.similar.length > 0 && (
+                <div className="col-span-full flex items-center gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  Nome parecido com: <strong>{createTipoCheck.similar.map((s) => s.nome).join(', ')}</strong>.
+                </div>
+              )}
+
+              <input
+                required
+                value={novoTipoNome}
+                onChange={(e) => setNovoTipoNome(e.target.value)}
+                placeholder="Nome do Tipo * (ex: Desinfetante 5L)"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs sm:col-span-3"
+              />
+              <input
+                type="number"
+                min={0}
+                step="any"
+                value={novoTipoMinimo}
+                onChange={(e) => setNovoTipoMinimo(e.target.value)}
+                placeholder="Est. Mínimo"
+                title="Estoque mínimo consolidado do tipo"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+              />
+              <input
+                value={novoTipoUnidade}
+                onChange={(e) => setNovoTipoUnidade(e.target.value.toUpperCase())}
+                placeholder="UN / GL"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs uppercase"
+              />
+              <button
+                type="submit"
+                disabled={Boolean(createTipoCheck.exactDuplicate)}
+                className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> Adicionar
+              </button>
+            </form>
+
+            {/* Edição Inline de Tipo */}
+            {editingTipo && (
+              <form
+                onSubmit={handleUpdateTipo}
+                className="mb-4 grid grid-cols-1 gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 sm:grid-cols-6"
+              >
+                <div className="col-span-full flex items-center justify-between text-[11px] font-bold text-indigo-800 uppercase">
+                  <span>Editando Tipo #{editingTipo.id}</span>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTipo(null)}
+                    className="text-xs font-semibold text-slate-600 hover:underline"
+                  >
+                    Cancelar edição
+                  </button>
+                </div>
+                {editTipoCheck.exactDuplicate && (
+                  <div className="col-span-full flex items-center gap-1.5 rounded-lg bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    Já existe outro tipo com o nome &quot;{editTipoCheck.exactDuplicate.nome}&quot;.
+                  </div>
+                )}
+                <input
+                  required
+                  value={editingTipo.nome}
+                  onChange={(e) => setEditingTipo({ ...editingTipo, nome: e.target.value })}
+                  className="rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs sm:col-span-3"
+                />
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={editingTipo.estoque_minimo}
+                  onChange={(e) => setEditingTipo({ ...editingTipo, estoque_minimo: Number(e.target.value) || 0 })}
+                  className="rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs"
+                />
+                <input
+                  value={editingTipo.unidade_padrao}
+                  onChange={(e) => setEditingTipo({ ...editingTipo, unidade_padrao: e.target.value.toUpperCase() })}
+                  className="rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs uppercase"
+                />
+                <button
+                  type="submit"
+                  disabled={Boolean(editTipoCheck.exactDuplicate)}
+                  className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  Salvar
+                </button>
+              </form>
+            )}
+
+            {/* Listagem de Tipos Cadastrados */}
+            <div className="flex-1 overflow-auto rounded-xl border border-slate-200">
+              {tipos.length === 0 ? (
+                <p className="py-8 text-center text-sm text-slate-500">
+                  Nenhum Tipo de Material cadastrado ainda. Adicione o primeiro acima.
+                </p>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-100 text-[11px] uppercase">
+                    <tr>
+                      <th className="px-3 py-2">Tipo de Material</th>
+                      <th className="px-3 py-2 text-right">Mín. Grupo</th>
+                      <th className="px-3 py-2 text-right">Total Grupo</th>
+                      <th className="px-3 py-2 text-center">Produtos</th>
+                      <th className="px-3 py-2 text-center">Status</th>
+                      <th className="px-3 py-2 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {tipos.map((t) => (
+                      <tr key={t.id} className={t.ativo ? 'hover:bg-slate-50' : 'bg-slate-50 opacity-75'}>
+                        <td className="px-3 py-2 font-semibold text-slate-900">{t.nome}</td>
+                        <td className="px-3 py-2 text-right font-mono">
+                          {t.estoque_minimo} {t.unidade_padrao}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <span
+                            className={`rounded-full px-2 py-0.5 font-bold ${
+                              t.abaixo_minimo ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-700'
+                            }`}
+                          >
+                            {t.estoque_total} {t.unidade_padrao}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-center font-mono text-slate-600">{t.total_produtos}</td>
+                        <td className="px-3 py-2 text-center">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              t.ativo ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            {t.ativo ? 'Ativo' : 'Inativo'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setEditingTipo({ ...t })}
+                              className="rounded p-1.5 text-blue-600 hover:bg-blue-50"
+                              title="Editar tipo"
+                              aria-label={`Editar tipo ${t.nome}`}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            {!t.ativo && (
+                              <button
+                                type="button"
+                                onClick={() => void handleReactivateTipo(t)}
+                                className="rounded p-1.5 text-emerald-600 hover:bg-emerald-50"
+                                title="Reativar tipo"
+                                aria-label={`Reativar tipo ${t.nome}`}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteTipo(t)}
+                              className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                              title="Excluir/Inativar tipo"
+                              aria-label={`Excluir tipo ${t.nome}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="mt-3 flex justify-end border-t border-slate-200 pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setTiposModalOpen(false);
+                  setEditingTipo(null);
+                }}
+                className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Fechar
+              </button>
             </div>
           </div>
         </div>

@@ -59,7 +59,7 @@ describe('Produtos XLSX (Export/Import Upsert por ID) & Motor de Stream ≤ 60 M
     // Cria produto inicial #1 com saldo 25
     const p1 = await admin.post('/api/products').send({
       nome: 'Detergente Original',
-      descricao: 'Frasco 500ml',
+      tipo_material: 'Detergente 500ml',
       categoria: 'Cozinha',
       unidade_padrao: 'UN',
       estoque_minimo: 5,
@@ -81,7 +81,7 @@ describe('Produtos XLSX (Export/Import Upsert por ID) & Motor de Stream ≤ 60 M
       {
         id: prodId,
         nome: 'Detergente Atualizado Via XLSX',
-        descricao: 'Nova descrição',
+        tipo_material: 'Detergente Neutro',
         categoria: 'Cozinha Pro',
         unidade_padrao: 'UN',
         estoque_atual: 99,
@@ -92,7 +92,7 @@ describe('Produtos XLSX (Export/Import Upsert por ID) & Motor de Stream ≤ 60 M
       {
         id: 0 as unknown as number, // ficará vazio na planilha -> NOVO
         nome: 'Sabão em Barra Novo',
-        descricao: 'Pacote 5un',
+        tipo_material: 'Sabão em Barra',
         categoria: 'Lavanderia',
         unidade_padrao: 'PCT',
         estoque_atual: 12,
@@ -103,7 +103,7 @@ describe('Produtos XLSX (Export/Import Upsert por ID) & Motor de Stream ≤ 60 M
       {
         id: 99999, // ID inexistente -> ERRO
         nome: 'Produto Fantasma',
-        descricao: '',
+        tipo_material: '',
         categoria: 'Geral',
         unidade_padrao: 'UN',
         estoque_atual: 1,
@@ -126,9 +126,9 @@ describe('Produtos XLSX (Export/Import Upsert por ID) & Motor de Stream ≤ 60 M
 
     const events = parseNdjson(prevRes.text);
     const doneEv = events.find((e) => e.type === 'done') as {
-      resumo: { total: number; atualizar: number; novos: number; erros: number };
+      resumo: { total: number; atualizar: number; novos: number; erros: number; novos_tipos: number };
     };
-    expect(doneEv.resumo).toEqual({ total: 3, atualizar: 1, novos: 1, erros: 1 });
+    expect(doneEv.resumo).toEqual({ total: 3, atualizar: 1, novos: 1, erros: 1, novos_tipos: 2 });
 
     const allPreviewItems = events
       .filter((e) => e.type === 'batch')

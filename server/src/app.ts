@@ -7,6 +7,7 @@ import healthRoutes from './routes/health.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import usersRoutes from './routes/users.routes.js';
 import productsRoutes from './routes/products.routes.js';
+import tiposMaterialRoutes from './routes/tiposMaterial.routes.js';
 import postosRoutes from './routes/postos.routes.js';
 import entradasRoutes from './routes/entradas.routes.js';
 import entregasRoutes from './routes/entregas.routes.js';
@@ -32,6 +33,7 @@ export function createApp() {
   app.use('/api/auth', authRoutes);
   app.use('/api/users', usersRoutes);
   app.use('/api/products', productsRoutes);
+  app.use('/api/tipos-material', tiposMaterialRoutes);
   app.use('/api/postos', postosRoutes);
   app.use('/api/entradas', entradasRoutes);
   app.use('/api/entregas', entregasRoutes);

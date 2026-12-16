@@ -11,10 +11,12 @@ interface DashboardData {
   entregasProntas: number;
   alertasProdutos: Array<{
     id: number;
+    tipo_alerta?: 'TIPO' | 'PRODUTO';
     nome: string;
     unidade_padrao: string;
     estoque_atual: number;
     estoque_minimo: number;
+    total_produtos?: number;
     foto_path: string;
   }>;
 }
@@ -111,32 +113,48 @@ export function DashboardPage() {
           <p className="text-sm text-slate-500">Nenhum alerta de estoque no momento.</p>
         ) : (
           <div className="divide-y divide-slate-100">
-            {data.alertasProdutos.map((p) => (
-              <div key={p.id} className="flex items-center justify-between py-2.5">
-                <div className="flex items-center gap-3">
-                  {p.foto_path ? (
-                    <img src={p.foto_path} alt={p.nome} className="h-10 w-10 rounded-lg object-cover" />
-                  ) : (
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-slate-100 text-slate-400">
-                      <Package className="h-5 w-5" />
+            {data.alertasProdutos.map((p) => {
+              const isTipo = p.tipo_alerta === 'TIPO';
+              return (
+                <div key={`${p.tipo_alerta || 'PRODUTO'}-${p.id}`} className="flex items-center justify-between py-2.5">
+                  <div className="flex items-center gap-3">
+                    {p.foto_path ? (
+                      <img src={p.foto_path} alt={p.nome} className="h-10 w-10 rounded-lg object-cover" />
+                    ) : (
+                      <div
+                        className={`flex h-10 w-10 items-center justify-center rounded-lg ${
+                          isTipo ? 'bg-indigo-50 text-indigo-600' : 'bg-slate-100 text-slate-400'
+                        }`}
+                      >
+                        <Package className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-sm font-semibold text-slate-900">{p.nome}</p>
+                        {isTipo && (
+                          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                            Tipo ({p.total_produtos ?? 0} prod.)
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        {isTipo ? 'Mínimo do Tipo:' : 'Mínimo:'} {p.estoque_minimo} {p.unidade_padrao}
+                      </p>
                     </div>
-                  )}
-                  <div>
-                    <p className="text-sm font-semibold text-slate-900">{p.nome}</p>
-                    <p className="text-xs text-slate-500">Mínimo: {p.estoque_minimo} {p.unidade_padrao}</p>
                   </div>
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-xs font-bold ${
+                      p.estoque_atual < 0
+                        ? 'bg-red-100 text-red-700'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {p.estoque_atual} {p.unidade_padrao}
+                  </span>
                 </div>
-                <span
-                  className={`rounded-full px-2.5 py-1 text-xs font-bold ${
-                    p.estoque_atual < 0
-                      ? 'bg-red-100 text-red-700'
-                      : 'bg-amber-100 text-amber-800'
-                  }`}
-                >
-                  {p.estoque_atual} {p.unidade_padrao}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

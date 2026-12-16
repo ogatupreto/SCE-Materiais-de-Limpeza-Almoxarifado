@@ -27,12 +27,21 @@ import {
   type InventarioDraftItem,
 } from '../lib/offlineStore';
 
+interface TipoMaterialOption {
+  id: number;
+  nome: string;
+  estoque_minimo: number;
+  unidade_padrao: string;
+  ativo: boolean;
+}
+
 interface ActiveModalState {
   mode: 'existing' | 'new';
   produto?: CachedProduct;
   scannedBarcode?: string;
   nome: string;
-  descricao: string;
+  tipo_material: string;
+  tipo_material_id: number | null;
   categoria: string;
   unidade_padrao: string;
   estoque_minimo: string;
@@ -55,6 +64,7 @@ export function InventarioPage() {
   const [tituloLote, setTituloLote] = useState('');
   const [observacoes, setObservacoes] = useState('');
   const [products, setProducts] = useState<CachedProduct[]>(() => loadProductsCache());
+  const [tiposMaterial, setTiposMaterial] = useState<TipoMaterialOption[]>([]);
   const [itens, setItens] = useState<InventarioDraftItem[]>([]);
   const [draftLoaded, setDraftLoaded] = useState(false);
 
@@ -109,6 +119,12 @@ export function InventarioPage() {
     });
   }, [modo, tituloLote, observacoes, itens, draftLoaded]);
 
+  useEffect(() => {
+    void apiFetch<TipoMaterialOption[]>('/api/tipos-material')
+      .then((list) => setTiposMaterial(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  }, []);
+
   const filteredProducts = useMemo(() => {
     const q = manualQuery.trim().toLowerCase();
     if (!q) return [];
@@ -116,7 +132,7 @@ export function InventarioPage() {
       .filter(
         (p) =>
           p.nome.toLowerCase().includes(q) ||
-          (p.descricao || '').toLowerCase().includes(q) ||
+          (p.tipo_material || '').toLowerCase().includes(q) ||
           (p.categoria || '').toLowerCase().includes(q) ||
           p.codigos_barras.some((cb) => cb.codigo.toLowerCase().includes(q))
       )
@@ -130,7 +146,8 @@ export function InventarioPage() {
       produto: prod,
       scannedBarcode,
       nome: prod.nome,
-      descricao: prod.descricao || '',
+      tipo_material: prod.tipo_material || '',
+      tipo_material_id: prod.tipo_material_id ?? null,
       categoria: prod.categoria || 'Limpeza',
       unidade_padrao: prod.unidade_padrao || 'UN',
       estoque_minimo: String(prod.estoque_minimo ?? 0),
@@ -151,7 +168,8 @@ export function InventarioPage() {
       mode: 'new',
       scannedBarcode,
       nome: prefillName,
-      descricao: '',
+      tipo_material: '',
+      tipo_material_id: null,
       categoria: 'Limpeza',
       unidade_padrao: 'UN',
       estoque_minimo: '0',
@@ -180,7 +198,8 @@ export function InventarioPage() {
         mode: foundInSession.is_new ? 'new' : 'existing',
         scannedBarcode: code,
         nome: foundInSession.nome,
-        descricao: foundInSession.descricao,
+        tipo_material: foundInSession.tipo_material,
+        tipo_material_id: foundInSession.tipo_material_id ?? null,
         categoria: foundInSession.categoria,
         unidade_padrao: foundInSession.unidade_padrao,
         estoque_minimo: String(foundInSession.estoque_minimo),
@@ -249,7 +268,8 @@ export function InventarioPage() {
         copy[idx] = {
           ...current,
           nome: modal.nome.trim(),
-          descricao: modal.descricao.trim(),
+          tipo_material: modal.tipo_material.trim(),
+          tipo_material_id: modal.tipo_material_id,
           categoria: modal.categoria.trim() || 'Limpeza',
           unidade_padrao: modal.unidade_padrao.trim().toUpperCase() || 'UN',
           estoque_minimo: Number(modal.estoque_minimo) || 0,
@@ -270,7 +290,8 @@ export function InventarioPage() {
         is_new: modal.mode === 'new',
         is_edited: modal.mode === 'existing' && modal.editingDetails,
         nome: modal.nome.trim(),
-        descricao: modal.descricao.trim(),
+        tipo_material: modal.tipo_material.trim(),
+        tipo_material_id: modal.tipo_material_id,
         categoria: modal.categoria.trim() || 'Limpeza',
         unidade_padrao: modal.unidade_padrao.trim().toUpperCase() || 'UN',
         estoque_minimo: Number(modal.estoque_minimo) || 0,
@@ -321,7 +342,8 @@ export function InventarioPage() {
           novo_produto: it.is_new
             ? {
                 nome: it.nome,
-                descricao: it.descricao,
+                tipo_material: it.tipo_material,
+                tipo_material_id: it.tipo_material_id ?? null,
                 categoria: it.categoria,
                 unidade_padrao: it.unidade_padrao,
                 estoque_minimo: it.estoque_minimo,
@@ -335,7 +357,8 @@ export function InventarioPage() {
             !it.is_new && it.is_edited
               ? {
                   nome: it.nome,
-                  descricao: it.descricao,
+                  tipo_material: it.tipo_material,
+                  tipo_material_id: it.tipo_material_id ?? null,
                   categoria: it.categoria,
                   unidade_padrao: it.unidade_padrao,
                   estoque_minimo: it.estoque_minimo,
@@ -495,14 +518,14 @@ export function InventarioPage() {
       {/* Busca Manual (funciona 100% offline sobre cache IndexedDB) */}
       <div className="rounded-xl border border-slate-200 bg-white p-4">
         <label className="mb-1 block text-xs font-bold text-slate-700 uppercase">
-          Busca Manual (nome, descrição ou código)
+          Busca Manual (nome, tipo de material ou código)
         </label>
         <div className="relative">
           <Search className="absolute top-3 left-3 h-4 w-4 text-slate-400" />
           <input
             value={manualQuery}
             onChange={(e) => setManualQuery(e.target.value)}
-            placeholder="Digite o nome, descrição ou código do produto..."
+            placeholder="Digite o nome, tipo de material ou código do produto..."
             className="w-full rounded-lg border border-slate-300 py-2.5 pr-3 pl-9 text-sm"
           />
         </div>
@@ -526,7 +549,7 @@ export function InventarioPage() {
                   <p className="text-sm font-semibold text-slate-900">{p.nome}</p>
                   <p className="text-xs text-slate-500">
                     Saldo: {p.estoque_atual} {p.unidade_padrao}
-                    {p.descricao ? ` · ${p.descricao}` : ''}
+                    {p.tipo_material ? ` · ${p.tipo_material}` : ''}
                   </p>
                 </div>
                 <Plus className="h-4 w-4 text-emerald-600" />
@@ -723,13 +746,33 @@ export function InventarioPage() {
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-700">Descrição / Detalhes</label>
-                    <input
-                      value={modal.descricao}
-                      onChange={(e) => setModal({ ...modal, descricao: e.target.value })}
-                      placeholder="Marca, fragrância, embalagem..."
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">Tipo de Material</label>
+                    <select
+                      value={modal.tipo_material_id ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!raw) {
+                          setModal({ ...modal, tipo_material_id: null, tipo_material: '' });
+                        } else {
+                          const tid = Number(raw);
+                          const found = tiposMaterial.find((t) => t.id === tid);
+                          setModal({
+                            ...modal,
+                            tipo_material_id: tid,
+                            tipo_material: found?.nome || '',
+                          });
+                        }
+                      }}
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                    />
+                    >
+                      <option value="">Sem tipo (mínimo individual)</option>
+                      {tiposMaterial.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.nome}
+                          {t.estoque_minimo > 0 ? ` (Mín: ${t.estoque_minimo} ${t.unidade_padrao})` : ''}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div className="grid grid-cols-3 gap-2">
                     <div>

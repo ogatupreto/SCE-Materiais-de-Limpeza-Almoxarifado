@@ -18,6 +18,7 @@ import {
   streamProductsXlsx,
   type ProductExportRow,
 } from '../services/productExcelService.js';
+import { normalizeName } from '../services/nameSimilarity.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -30,7 +31,8 @@ const uploadProductsXlsx = createDiskUploadSingle('arquivo');
 
 const productSchema = z.object({
   nome: z.string().trim().min(2),
-  descricao: z.string().optional().default(''),
+  tipo_material: z.string().optional().default(''),
+  tipo_material_id: z.coerce.number().int().positive().nullable().optional(),
   categoria: z.string().optional().default('Geral'),
   unidade_padrao: z.string().trim().min(1).default('UN'),
   estoque_minimo: z.coerce.number().min(0).default(0),
@@ -50,6 +52,42 @@ const ajusteSchema = z.object({
   motivo: z.string().trim().min(3, 'Informe o motivo do ajuste.'),
 });
 
+function resolveTipoMaterial(
+  db: ReturnType<typeof getDb>,
+  tipoMaterialId: number | null | undefined,
+  tipoMaterialNome: string | undefined,
+  unidadePadrao = 'UN',
+  autoCreate = false
+): { id: number | null; nome: string } {
+  if (tipoMaterialId) {
+    const row = db
+      .prepare('SELECT id, nome FROM tipos_material WHERE id = ?')
+      .get(tipoMaterialId) as { id: number; nome: string } | undefined;
+    if (row) return { id: row.id, nome: row.nome };
+  }
+
+  const trimmed = (tipoMaterialNome || '').trim();
+  if (!trimmed) {
+    return { id: null, nome: '' };
+  }
+
+  const allTipos = db.prepare('SELECT id, nome FROM tipos_material').all() as Array<{ id: number; nome: string }>;
+  const targetNorm = normalizeName(trimmed);
+  const found = allTipos.find((t) => normalizeName(t.nome) === targetNorm);
+  if (found) {
+    return { id: found.id, nome: found.nome };
+  }
+
+  if (autoCreate) {
+    const info = db
+      .prepare('INSERT INTO tipos_material (nome, estoque_minimo, unidade_padrao, ativo) VALUES (?, 0, ?, 1)')
+      .run(trimmed, (unidadePadrao || 'UN').toUpperCase());
+    return { id: Number(info.lastInsertRowid), nome: trimmed };
+  }
+
+  return { id: null, nome: trimmed };
+}
+
 function attachBarcodes(products: Array<Record<string, unknown>>) {
   const db = getDb();
   const codes = db
@@ -63,11 +101,50 @@ function attachBarcodes(products: Array<Record<string, unknown>>) {
     byProd.set(c.produto_id, list);
   }
 
-  return products.map((p) => ({
-    ...p,
-    ativo: Boolean(p.ativo),
-    codigos_barras: byProd.get(Number(p.id)) || [],
-  }));
+  const tipos = db
+    .prepare(`
+      SELECT
+        t.id,
+        t.nome,
+        t.estoque_minimo,
+        t.unidade_padrao,
+        t.ativo,
+        COALESCE(SUM(CASE WHEN p.ativo = 1 THEN p.estoque_atual ELSE 0 END), 0) AS estoque_total
+      FROM tipos_material t
+      LEFT JOIN produtos p ON p.tipo_material_id = t.id
+      GROUP BY t.id
+    `)
+    .all() as Array<{
+      id: number;
+      nome: string;
+      estoque_minimo: number;
+      unidade_padrao: string;
+      ativo: number;
+      estoque_total: number;
+    }>;
+
+  const tipoMap = new Map(tipos.map((t) => [t.id, t]));
+
+  return products.map((p) => {
+    const tipoId = p.tipo_material_id ? Number(p.tipo_material_id) : null;
+    const tipo = tipoId ? tipoMap.get(tipoId) : undefined;
+    const tipoAtivo = Boolean(tipo?.ativo);
+    const tipoMinimo = tipoAtivo ? Number(tipo?.estoque_minimo || 0) : 0;
+    const tipoTotal = tipo ? Number(tipo.estoque_total || 0) : 0;
+    const tipoAbaixoMinimo = tipoAtivo && tipoMinimo > 0 && tipoTotal < tipoMinimo;
+
+    return {
+      ...p,
+      tipo_material_id: tipoId,
+      tipo_material: tipo ? tipo.nome : String(p.tipo_material || ''),
+      tipo_estoque_minimo: tipoMinimo,
+      tipo_unidade_padrao: tipo ? tipo.unidade_padrao : '',
+      tipo_estoque_total: tipoTotal,
+      tipo_abaixo_minimo: tipoAbaixoMinimo,
+      ativo: Boolean(p.ativo),
+      codigos_barras: byProd.get(Number(p.id)) || [],
+    };
+  });
 }
 
 router.get('/', (req, res) => {
@@ -82,7 +159,7 @@ router.get('/', (req, res) => {
     sql += ' AND ativo = 1';
   }
   if (q) {
-    sql += ` AND (nome LIKE ? OR descricao LIKE ? OR categoria LIKE ? OR id IN (SELECT produto_id FROM produto_codigos_barras WHERE codigo LIKE ?))`;
+    sql += ` AND (nome LIKE ? OR tipo_material LIKE ? OR categoria LIKE ? OR id IN (SELECT produto_id FROM produto_codigos_barras WHERE codigo LIKE ?))`;
     const like = `%${q}%`;
     params.push(like, like, like, like);
   }
@@ -104,7 +181,7 @@ router.get('/export/xlsx', async (req, res) => {
     sql += ' AND ativo = 1';
   }
   if (q) {
-    sql += ` AND (nome LIKE ? OR descricao LIKE ? OR categoria LIKE ? OR id IN (SELECT produto_id FROM produto_codigos_barras WHERE codigo LIKE ?))`;
+    sql += ` AND (nome LIKE ? OR tipo_material LIKE ? OR categoria LIKE ? OR id IN (SELECT produto_id FROM produto_codigos_barras WHERE codigo LIKE ?))`;
     const like = `%${q}%`;
     params.push(like, like, like, like);
   }
@@ -152,8 +229,14 @@ router.post('/import/preview-stream', requireAdmin, uploadProductsXlsx, async (r
       existingBarcodes.set(bc.codigo, bc.produto_id);
     }
 
+    const existingTipos = new Map<string, { id: number; nome: string }>();
+    for (const t of db.prepare('SELECT id, nome FROM tipos_material').all() as Array<{ id: number; nome: string }>) {
+      existingTipos.set(normalizeName(t.nome), t);
+    }
+
     const seenBarcodesInFile = new Set<string>();
-    const resumo = { total: 0, atualizar: 0, novos: 0, erros: 0 };
+    const seenNewTipos = new Set<string>();
+    const resumo = { total: 0, atualizar: 0, novos: 0, erros: 0, novos_tipos: 0 };
 
     writeNdjsonEvent(res, {
       type: 'start',
@@ -169,6 +252,7 @@ router.post('/import/preview-stream', requireAdmin, uploadProductsXlsx, async (r
           let erro = '';
           let nome_atual = '';
           let estoque_atual_servidor: number | null = null;
+          let novo_tipo = false;
 
           if (!row.nome.trim() || row.nome.trim().length < 2) {
             acao = 'ERRO';
@@ -201,6 +285,17 @@ router.post('/import/preview-stream', requireAdmin, uploadProductsXlsx, async (r
             }
           }
 
+          if (acao !== 'ERRO' && row.tipo_material.trim()) {
+            const normTipo = normalizeName(row.tipo_material);
+            if (!existingTipos.has(normTipo)) {
+              novo_tipo = true;
+              if (!seenNewTipos.has(normTipo)) {
+                seenNewTipos.add(normTipo);
+                resumo.novos_tipos += 1;
+              }
+            }
+          }
+
           resumo.total += 1;
           if (acao === 'ATUALIZAR') resumo.atualizar += 1;
           else if (acao === 'NOVO') resumo.novos += 1;
@@ -212,6 +307,7 @@ router.post('/import/preview-stream', requireAdmin, uploadProductsXlsx, async (r
             erro,
             nome_atual,
             estoque_atual_servidor,
+            novo_tipo,
           };
         });
 
@@ -247,7 +343,7 @@ const confirmImportSchema = z.object({
         id: z.number().int().positive().nullable().optional(),
         acao: z.enum(['ATUALIZAR', 'NOVO']),
         nome: z.string().trim().min(2),
-        descricao: z.string().optional().default(''),
+        tipo_material: z.string().optional().default(''),
         categoria: z.string().optional().default('Geral'),
         unidade_padrao: z.string().trim().min(1).default('UN'),
         estoque_atual: z.coerce.number().optional().default(0),
@@ -290,6 +386,8 @@ router.post('/import/confirm-stream', requireAdmin, async (req, res) => {
 
       runTransaction((db) => {
         for (const item of slice) {
+          const resolvedTipo = resolveTipoMaterial(db, null, item.tipo_material, item.unidade_padrao, true);
+
           if (item.acao === 'ATUALIZAR' && item.id) {
             const curr = db
               .prepare('SELECT id, estoque_atual FROM produtos WHERE id = ?')
@@ -298,12 +396,13 @@ router.post('/import/confirm-stream', requireAdmin, async (req, res) => {
 
             db.prepare(`
               UPDATE produtos
-              SET nome = ?, descricao = ?, categoria = ?, unidade_padrao = ?,
+              SET nome = ?, tipo_material = ?, tipo_material_id = ?, categoria = ?, unidade_padrao = ?,
                   estoque_minimo = ?, ativo = ?, atualizado_em = datetime('now', 'localtime')
               WHERE id = ?
             `).run(
               item.nome,
-              item.descricao,
+              resolvedTipo.nome,
+              resolvedTipo.id,
               item.categoria,
               item.unidade_padrao.toUpperCase(),
               item.estoque_minimo,
@@ -337,12 +436,13 @@ router.post('/import/confirm-stream', requireAdmin, async (req, res) => {
             const initialStock = atualizarEstoque ? item.estoque_atual : 0;
             const info = db
               .prepare(`
-                INSERT INTO produtos (nome, descricao, categoria, unidade_padrao, estoque_atual, estoque_minimo, ativo)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO produtos (nome, tipo_material, tipo_material_id, categoria, unidade_padrao, estoque_atual, estoque_minimo, ativo)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
               `)
               .run(
                 item.nome,
-                item.descricao,
+                resolvedTipo.nome,
+                resolvedTipo.id,
                 item.categoria,
                 item.unidade_padrao.toUpperCase(),
                 initialStock,
@@ -440,14 +540,22 @@ router.post('/', (req, res) => {
 
   try {
     const id = runTransaction((db) => {
+      const resolvedTipo = resolveTipoMaterial(
+        db,
+        parsed.data.tipo_material_id,
+        parsed.data.tipo_material,
+        parsed.data.unidade_padrao,
+        false
+      );
       const info = db
         .prepare(`
-          INSERT INTO produtos (nome, descricao, categoria, unidade_padrao, estoque_minimo, ativo)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO produtos (nome, tipo_material, tipo_material_id, categoria, unidade_padrao, estoque_minimo, ativo)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           parsed.data.nome,
-          parsed.data.descricao,
+          resolvedTipo.nome,
+          resolvedTipo.id,
           parsed.data.categoria,
           parsed.data.unidade_padrao.toUpperCase(),
           parsed.data.estoque_minimo,
@@ -492,15 +600,22 @@ router.put('/:id', (req, res) => {
       if (!exists) throw new Error('NOT_FOUND');
 
       const fields: string[] = [];
-      const values: (string | number)[] = [];
+      const values: (string | number | null)[] = [];
 
       if (parsed.data.nome !== undefined) {
         fields.push('nome = ?');
         values.push(parsed.data.nome);
       }
-      if (parsed.data.descricao !== undefined) {
-        fields.push('descricao = ?');
-        values.push(parsed.data.descricao);
+      if (parsed.data.tipo_material_id !== undefined || parsed.data.tipo_material !== undefined) {
+        const resolvedTipo = resolveTipoMaterial(
+          db,
+          parsed.data.tipo_material_id,
+          parsed.data.tipo_material,
+          parsed.data.unidade_padrao || 'UN',
+          false
+        );
+        fields.push('tipo_material = ?', 'tipo_material_id = ?');
+        values.push(resolvedTipo.nome, resolvedTipo.id);
       }
       if (parsed.data.categoria !== undefined) {
         fields.push('categoria = ?');

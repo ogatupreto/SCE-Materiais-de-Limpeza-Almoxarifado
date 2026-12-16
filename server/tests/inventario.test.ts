@@ -53,7 +53,7 @@ describe('Inventário Presencial em Lote & Idempotência Offline', () => {
           temp_key: 'k1',
           novo_produto: {
             nome: 'Desinfetante Lavanda 5L',
-            descricao: 'Galão reforçado',
+            tipo_material: 'Desinfetante 5L',
             categoria: 'Limpeza Pesada',
             unidade_padrao: 'UN',
             estoque_minimo: 6,
@@ -76,7 +76,7 @@ describe('Inventário Presencial em Lote & Idempotência Offline', () => {
     let prods = await op.get('/api/products');
     const created = prods.body.find((p: { id: number }) => p.id === prodId);
     expect(created.estoque_atual).toBe(36);
-    expect(created.descricao).toBe('Galão reforçado');
+    expect(created.tipo_material).toBe('Desinfetante 5L');
 
     // Reenvio idempotente do mesmo client_uuid NÃO pode somar +36 novamente
     const resDup = await op.post('/api/entradas/inventario-lote').send(payload);
@@ -123,7 +123,7 @@ describe('Inventário Presencial em Lote & Idempotência Offline', () => {
           temp_key: 'a1',
           produto_id: prodId,
           atualizar_produto: {
-            descricao: 'Frasco com gatilho',
+            tipo_material: 'Frasco com gatilho',
             novo_codigo_barras: '7898888111122',
           },
           quantidade_informada: 12,
@@ -142,7 +142,7 @@ describe('Inventário Presencial em Lote & Idempotência Offline', () => {
     const byCode = await admin.get('/api/products/barcode/7898888111122');
     expect(byCode.status).toBe(200);
     expect(byCode.body.estoque_atual).toBe(12);
-    expect(byCode.body.descricao).toBe('Frasco com gatilho');
+    expect(byCode.body.tipo_material).toBe('Frasco com gatilho');
 
     const entradas = await admin.get('/api/entradas');
     const row = entradas.body.find((e: { id: number }) => e.id === invRes.body.id);

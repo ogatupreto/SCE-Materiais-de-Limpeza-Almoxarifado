@@ -103,11 +103,50 @@ function queryEntregasReport(query: Record<string, unknown>) {
 router.get('/dashboard', (_req, res) => {
   const db = getDb();
   const totalProdutos = (db.prepare('SELECT COUNT(*) as c FROM produtos WHERE ativo = 1').get() as { c: number }).c;
-  const abaixoMinimo = (
+
+  // Alertas consolidados por Tipo de Material (soma dos produtos ativos do tipo < estoque_minimo do tipo)
+  const alertasTipos = db
+    .prepare(`
+      SELECT
+        t.id,
+        t.nome,
+        t.unidade_padrao,
+        t.estoque_minimo,
+        COUNT(CASE WHEN p.ativo = 1 THEN 1 END) AS total_produtos,
+        COALESCE(SUM(CASE WHEN p.ativo = 1 THEN p.estoque_atual ELSE 0 END), 0) AS estoque_atual
+      FROM tipos_material t
+      LEFT JOIN produtos p ON p.tipo_material_id = t.id AND p.ativo = 1
+      WHERE t.ativo = 1 AND t.estoque_minimo > 0
+      GROUP BY t.id
+      HAVING COALESCE(SUM(CASE WHEN p.ativo = 1 THEN p.estoque_atual ELSE 0 END), 0) < t.estoque_minimo
+      ORDER BY estoque_atual ASC
+    `)
+    .all() as Array<{
+      id: number;
+      nome: string;
+      unidade_padrao: string;
+      estoque_minimo: number;
+      total_produtos: number;
+      estoque_atual: number;
+    }>;
+
+  // Produtos sem tipo com mínimo configurado (ou tipo inativo / mínimo 0) abaixo do mínimo individual
+  const abaixoMinimoIndividuais = (
     db
-      .prepare('SELECT COUNT(*) as c FROM produtos WHERE ativo = 1 AND estoque_atual <= estoque_minimo AND estoque_minimo > 0')
+      .prepare(`
+        SELECT COUNT(*) as c
+        FROM produtos p
+        LEFT JOIN tipos_material t ON t.id = p.tipo_material_id AND t.ativo = 1
+        WHERE p.ativo = 1
+          AND COALESCE(t.estoque_minimo, 0) <= 0
+          AND p.estoque_minimo > 0
+          AND p.estoque_atual < p.estoque_minimo
+      `)
       .get() as { c: number }
   ).c;
+
+  const abaixoMinimo = alertasTipos.length + abaixoMinimoIndividuais;
+
   const saldoNegativo = (
     db.prepare('SELECT COUNT(*) as c FROM produtos WHERE ativo = 1 AND estoque_atual < 0').get() as { c: number }
   ).c;
@@ -117,11 +156,50 @@ router.get('/dashboard', (_req, res) => {
   const entregasProntas = (
     db.prepare("SELECT COUNT(*) as c FROM entregas WHERE status = 'PRONTO_PARA_ENTREGA'").get() as { c: number }
   ).c;
-  const alertasProdutos = db
-    .prepare(
-      'SELECT id, nome, unidade_padrao, estoque_atual, estoque_minimo, foto_path FROM produtos WHERE ativo = 1 AND (estoque_atual < 0 OR (estoque_minimo > 0 AND estoque_atual <= estoque_minimo)) ORDER BY estoque_atual ASC LIMIT 10'
-    )
-    .all();
+
+  const alertasIndividuais = db
+    .prepare(`
+      SELECT p.id, p.nome, p.unidade_padrao, p.estoque_atual, p.estoque_minimo, p.foto_path
+      FROM produtos p
+      LEFT JOIN tipos_material t ON t.id = p.tipo_material_id AND t.ativo = 1
+      WHERE p.ativo = 1
+        AND (
+          p.estoque_atual < 0
+          OR (
+            COALESCE(t.estoque_minimo, 0) <= 0
+            AND p.estoque_minimo > 0
+            AND p.estoque_atual < p.estoque_minimo
+          )
+        )
+      ORDER BY p.estoque_atual ASC
+      LIMIT 15
+    `)
+    .all() as Array<{
+      id: number;
+      nome: string;
+      unidade_padrao: string;
+      estoque_atual: number;
+      estoque_minimo: number;
+      foto_path: string;
+    }>;
+
+  const alertasProdutos = [
+    ...alertasTipos.map((t) => ({
+      id: t.id,
+      tipo_alerta: 'TIPO' as const,
+      nome: t.nome,
+      unidade_padrao: t.unidade_padrao,
+      estoque_atual: Number(t.estoque_atual),
+      estoque_minimo: Number(t.estoque_minimo),
+      total_produtos: Number(t.total_produtos),
+      foto_path: '',
+    })),
+    ...alertasIndividuais.map((p) => ({
+      ...p,
+      tipo_alerta: 'PRODUTO' as const,
+      total_produtos: 1,
+    })),
+  ].slice(0, 20);
 
   res.json({
     totalProdutos,
@@ -129,6 +207,7 @@ router.get('/dashboard', (_req, res) => {
     saldoNegativo,
     nfsPendentes,
     entregasProntas,
+    alertasTipos,
     alertasProdutos,
   });
 });

@@ -67,10 +67,21 @@ export function initDatabase(dbPath: string): DatabaseSync {
       criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS tipos_material (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      nome TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      estoque_minimo REAL NOT NULL DEFAULT 0,
+      unidade_padrao TEXT NOT NULL DEFAULT 'UN',
+      ativo INTEGER NOT NULL DEFAULT 1,
+      criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      atualizado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS produtos (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       nome TEXT NOT NULL,
-      descricao TEXT DEFAULT '',
+      tipo_material TEXT DEFAULT '',
+      tipo_material_id INTEGER REFERENCES tipos_material(id) ON DELETE SET NULL,
       categoria TEXT DEFAULT 'Geral',
       unidade_padrao TEXT NOT NULL DEFAULT 'UN',
       estoque_atual REAL NOT NULL DEFAULT 0,
@@ -268,6 +279,31 @@ export function initDatabase(dbPath: string): DatabaseSync {
     },
   ].filter((m) => !hasColumn(m.table, m.col));
 
+  // Migração segura: renomear produtos.descricao -> produtos.tipo_material e vincular tipos_material
+  const hasProdDescricao = hasColumn('produtos', 'descricao');
+  const hasProdTipoMaterial = hasColumn('produtos', 'tipo_material');
+  const hasProdTipoMaterialId = hasColumn('produtos', 'tipo_material_id');
+  if (hasProdDescricao && !hasProdTipoMaterial) {
+    pendingMigrations.push({
+      table: 'produtos',
+      col: 'tipo_material',
+      ddl: 'ALTER TABLE produtos RENAME COLUMN descricao TO tipo_material',
+    });
+  } else if (!hasProdDescricao && !hasProdTipoMaterial) {
+    pendingMigrations.push({
+      table: 'produtos',
+      col: 'tipo_material',
+      ddl: "ALTER TABLE produtos ADD COLUMN tipo_material TEXT DEFAULT ''",
+    });
+  }
+  if (!hasProdTipoMaterialId) {
+    pendingMigrations.push({
+      table: 'produtos',
+      col: 'tipo_material_id',
+      ddl: 'ALTER TABLE produtos ADD COLUMN tipo_material_id INTEGER REFERENCES tipos_material(id) ON DELETE SET NULL',
+    });
+  }
+
   if (pendingMigrations.length > 0) {
     // Backup automático de segurança antes de aplicar migração em banco já populado
     try {
@@ -288,7 +324,35 @@ export function initDatabase(dbPath: string): DatabaseSync {
     }
   }
 
+  // Vincular automaticamente valores distintos já existentes em produtos.tipo_material à tabela tipos_material
+  const unlinkedTipos = db
+    .prepare(`
+      SELECT TRIM(tipo_material) as nome, MAX(unidade_padrao) as unidade_padrao
+      FROM produtos
+      WHERE TRIM(COALESCE(tipo_material, '')) != '' AND tipo_material_id IS NULL
+      GROUP BY LOWER(TRIM(tipo_material))
+    `)
+    .all() as Array<{ nome: string; unidade_padrao: string }>;
+
+  if (unlinkedTipos.length > 0) {
+    const insertTipo = db.prepare(
+      'INSERT OR IGNORE INTO tipos_material (nome, estoque_minimo, unidade_padrao, ativo) VALUES (?, 0, ?, 1)'
+    );
+    for (const t of unlinkedTipos) {
+      insertTipo.run(t.nome, t.unidade_padrao || 'UN');
+    }
+    db.exec(`
+      UPDATE produtos
+      SET tipo_material = TRIM(tipo_material),
+          tipo_material_id = (
+            SELECT id FROM tipos_material WHERE nome = TRIM(produtos.tipo_material) COLLATE NOCASE LIMIT 1
+          )
+      WHERE TRIM(COALESCE(tipo_material, '')) != '' AND tipo_material_id IS NULL
+    `);
+  }
+
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_produtos_tipo_material_id ON produtos(tipo_material_id);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_entradas_client_uuid
       ON entradas(client_uuid) WHERE client_uuid IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_entregas_client_uuid

@@ -34,7 +34,7 @@ describe('InventarioPage — bipagem, cadastro rápido inline e operação offli
       {
         id: 10,
         nome: 'Detergente 500ml',
-        descricao: 'Neutro',
+        tipo_material: 'Detergente Neutro',
         categoria: 'Limpeza',
         unidade_padrao: 'UN',
         estoque_atual: 8,
@@ -76,9 +76,6 @@ describe('InventarioPage — bipagem, cadastro rápido inline e operação offli
     await waitFor(() => expect(screen.getByText(/Novo Produto \(Cadastro Rápido\)/i)).toBeInTheDocument());
     fireEvent.change(screen.getByPlaceholderText(/Ex: Desinfetante Pinho 5L/i), {
       target: { value: 'Limpador Multiuso 1L' },
-    });
-    fireEvent.change(screen.getByPlaceholderText(/Marca, fragrância/i), {
-      target: { value: 'Tradicional azul' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Confirmar Item/i }));
 

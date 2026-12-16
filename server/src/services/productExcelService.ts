@@ -7,7 +7,7 @@ import { normalizeName } from './nameSimilarity.js';
 export interface ProductExportRow {
   id: number;
   nome: string;
-  descricao?: string;
+  tipo_material?: string;
   categoria?: string;
   unidade_padrao: string;
   estoque_atual: number;
@@ -20,7 +20,7 @@ export interface ParsedProductImportRow {
   linha_origem: number;
   id: number | null;
   nome: string;
-  descricao: string;
+  tipo_material: string;
   categoria: string;
   unidade_padrao: string;
   estoque_atual: number;
@@ -70,7 +70,7 @@ export async function buildProductsExcelBuffer(products: ProductExportRow[]): Pr
     columns: [
       { header: 'ID', key: 'id', width: 10 },
       { header: 'Nome', key: 'nome', width: 36 },
-      { header: 'Descrição', key: 'descricao', width: 32 },
+      { header: 'Tipo de Material', key: 'tipo_material', width: 30 },
       { header: 'Categoria', key: 'categoria', width: 18 },
       { header: 'Unidade', key: 'unidade_padrao', width: 12 },
       { header: 'Estoque Atual', key: 'estoque_atual', width: 16 },
@@ -81,7 +81,7 @@ export async function buildProductsExcelBuffer(products: ProductExportRow[]): Pr
     rows: products.map((p) => ({
       id: p.id,
       nome: p.nome,
-      descricao: p.descricao || '',
+      tipo_material: p.tipo_material || '',
       categoria: p.categoria || 'Geral',
       unidade_padrao: p.unidade_padrao,
       estoque_atual: p.estoque_atual,
@@ -130,8 +130,14 @@ export async function streamProductsXlsx(
           candidate.id = colNum;
         } else if (norm === 'nome' || norm === 'material' || norm === 'produto') {
           candidate.nome = colNum;
-        } else if (norm === 'descricao' || norm === 'detalhes') {
-          candidate.descricao = colNum;
+        } else if (
+          norm === 'tipo de material' ||
+          norm === 'tipo material' ||
+          norm === 'tipo' ||
+          norm === 'descricao' ||
+          norm === 'detalhes'
+        ) {
+          candidate.tipo_material = colNum;
         } else if (norm === 'categoria') {
           candidate.categoria = colNum;
         } else if (norm === 'unidade' || norm === 'un') {
@@ -168,7 +174,7 @@ export async function streamProductsXlsx(
       linha_origem: r,
       id,
       nome,
-      descricao: colMap.descricao ? cellToString(row.getCell(colMap.descricao).value) : '',
+      tipo_material: colMap.tipo_material ? cellToString(row.getCell(colMap.tipo_material).value) : '',
       categoria: (colMap.categoria ? cellToString(row.getCell(colMap.categoria).value) : '') || 'Geral',
       unidade_padrao: (colMap.unidade_padrao ? cellToString(row.getCell(colMap.unidade_padrao).value) : 'UN').toUpperCase() || 'UN',
       estoque_atual: colMap.estoque_atual ? parseNumber(row.getCell(colMap.estoque_atual).value) : 0,
