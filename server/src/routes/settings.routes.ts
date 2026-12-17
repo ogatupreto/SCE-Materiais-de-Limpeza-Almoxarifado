@@ -1,25 +1,15 @@
 import { Router } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import multer from 'multer';
 import sharp from 'sharp';
 import { createDatabaseBackup, getDb, logAudit } from '../config/db.js';
 import { env } from '../config/env.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { createImageUploadMiddleware } from '../middleware/routeHelpers.js';
 import { listWindowsPrinters } from '../services/printService.js';
 
 const router = Router();
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (!/^image\/(png|jpeg|jpg|webp|gif|bmp|avif)$/i.test(file.mimetype || '')) {
-      cb(new Error('Envie apenas arquivos de imagem válidos (PNG, JPG, WebP ou GIF).'));
-      return;
-    }
-    cb(null, true);
-  },
-});
+const uploadLogo = createImageUploadMiddleware('logo', 5 * 1024 * 1024);
 
 const PUBLIC_SETTING_KEYS = new Set(['empresa_nome', 'empresa_subtitulo', 'logo_path']);
 
@@ -70,15 +60,7 @@ router.put('/', requireAuth, requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-router.post('/logo', requireAuth, requireAdmin, (req, res, next) => {
-  upload.single('logo')(req, res, (err: unknown) => {
-    if (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Arquivo de logo inválido.' });
-      return;
-    }
-    next();
-  });
-}, async (req, res) => {
+router.post('/logo', requireAuth, requireAdmin, uploadLogo, async (req, res) => {
   if (!req.file) {
     res.status(400).json({ error: 'Envie uma imagem para o logo.' });
     return;

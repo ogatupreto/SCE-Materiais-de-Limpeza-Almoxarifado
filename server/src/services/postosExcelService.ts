@@ -1,5 +1,9 @@
-import fs from 'node:fs';
-import ExcelJS from 'exceljs';
+import {
+  cellToString,
+  loadFirstWorksheetFromStream,
+  parseActiveFlag,
+  parseOptionalId,
+} from './excelCellUtils.js';
 import { buildExcelBuffer } from './excelReportService.js';
 import { DEFAULT_STREAM_BATCH_SIZE, sleepYield } from './importStreamService.js';
 import { normalizeName } from './nameSimilarity.js';
@@ -25,32 +29,6 @@ export interface ParsedPostoImportRow {
   telefone: string;
   observacoes: string;
   ativo: boolean;
-}
-
-function cellToString(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'object' && val !== null) {
-    const obj = val as Record<string, unknown>;
-    if (typeof obj.text === 'string') return obj.text.trim();
-    if (obj.result !== undefined) return cellToString(obj.result);
-    if (Array.isArray(obj.richText)) {
-      return obj.richText.map((r: { text?: string }) => r.text || '').join('').trim();
-    }
-  }
-  return String(val).trim();
-}
-
-function parseOptionalId(val: unknown): number | null {
-  const s = cellToString(val).replace(/^#/, '').trim();
-  if (!s) return null;
-  const n = Number(s);
-  return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-function parseActive(val: unknown): boolean {
-  const norm = normalizeName(cellToString(val));
-  if (!norm) return true;
-  return !['inativo', 'nao', 'false', '0', 'off'].includes(norm);
 }
 
 export async function buildPostosExcelBuffer(postos: PostoExportRow[]): Promise<Buffer> {
@@ -91,14 +69,7 @@ export async function streamPostosXlsx(
   options: { batchSize?: number; shouldAbort?: () => boolean } = {}
 ): Promise<{ totalParsed: number }> {
   const batchSize = options.batchSize || DEFAULT_STREAM_BATCH_SIZE;
-  const wb = new ExcelJS.Workbook();
-  const rs = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
-  await wb.xlsx.read(rs);
-
-  const ws = wb.worksheets[0];
-  if (!ws) {
-    throw new Error('Planilha XLSX vazia (nenhuma aba encontrada).');
-  }
+  const ws = await loadFirstWorksheetFromStream(filePath);
 
   let headerRowFound = false;
   const colMap: Record<string, number> = {};
@@ -154,7 +125,7 @@ export async function streamPostosXlsx(
       responsavel: colMap.responsavel ? cellToString(row.getCell(colMap.responsavel).value) : '',
       telefone: colMap.telefone ? cellToString(row.getCell(colMap.telefone).value) : '',
       observacoes: colMap.observacoes ? cellToString(row.getCell(colMap.observacoes).value) : '',
-      ativo: colMap.ativo ? parseActive(row.getCell(colMap.ativo).value) : true,
+      ativo: colMap.ativo ? parseActiveFlag(row.getCell(colMap.ativo).value) : true,
     });
     totalParsed += 1;
 

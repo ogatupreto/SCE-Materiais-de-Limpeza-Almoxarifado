@@ -44,13 +44,20 @@ export function EntregasPage() {
   }
 
   async function handleConfirmSigned(id: number) {
-    const recebido_por = prompt('Nome de quem assinou o recebimento no posto (opcional):') ?? '';
-    await apiFetch(`/api/entregas/${id}/confirmar-entrega`, {
-      method: 'POST',
-      body: JSON.stringify({ recebido_por }),
-    });
-    setMsg(`Pedido #${id} marcado como ENTREGUE/ASSINADO.`);
-    await load();
+    const recebido_por = prompt('Nome de quem assinou o recebimento no posto (mínimo 2 caracteres):');
+    if (recebido_por === null) return;
+    setErr('');
+    setMsg('');
+    try {
+      await apiFetch(`/api/entregas/${id}/confirmar-entrega`, {
+        method: 'POST',
+        body: JSON.stringify({ recebido_por: recebido_por.trim() }),
+      });
+      setMsg(`Pedido #${id} marcado como ENTREGUE/ASSINADO.`);
+      await load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Erro ao confirmar entrega.');
+    }
   }
 
   async function handleCancel(id: number) {

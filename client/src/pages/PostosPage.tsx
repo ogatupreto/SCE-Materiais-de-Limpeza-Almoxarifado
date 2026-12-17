@@ -1,20 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
   FileSpreadsheet,
   FileUp,
-  Grid3x3,
-  LayoutGrid,
-  List,
   Pause,
   Pencil,
   Play,
   Plus,
   RotateCcw,
   Search,
-  Square,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -22,6 +18,8 @@ import { apiFetch } from '../lib/api';
 import { findDuplicateOrSimilar } from '../lib/nameSimilarity';
 import { consumeNdjsonStream, MAX_IMPORT_BYTES } from '../lib/ndjsonStream';
 import { useAuth } from '../context/AuthContext';
+import { ViewModeSelector, useViewMode } from '../components/ViewModeSelector';
+import { useNdjsonStreamControls } from '../hooks/useNdjsonStreamControls';
 
 interface Posto {
   id: number;
@@ -36,7 +34,6 @@ interface Posto {
 }
 
 type StatusFilter = 'ALL' | 'ACTIVE' | 'INACTIVE';
-type ViewMode = 'details' | 'small' | 'medium' | 'large';
 const VIEW_MODE_STORAGE_KEY = 'sce_postos_view_mode';
 
 interface ImportPostoPreviewItem {
@@ -55,16 +52,6 @@ interface ImportPostoPreviewItem {
   ativo: boolean;
 }
 
-function loadSavedViewMode(): ViewMode {
-  try {
-    const v = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-    if (v === 'details' || v === 'small' || v === 'medium' || v === 'large') return v;
-  } catch {
-    // ignore
-  }
-  return 'medium';
-}
-
 export function PostosPage() {
   const { user } = useAuth();
   const isAdmin = user?.tier === 'ADMIN';
@@ -76,7 +63,7 @@ export function PostosPage() {
   // Filtros e visualização
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
-  const [viewMode, setViewMode] = useState<ViewMode>(loadSavedViewMode);
+  const [viewMode, changeViewMode] = useViewMode(VIEW_MODE_STORAGE_KEY);
 
   // Formulário novo posto
   const [nome, setNome] = useState('');
@@ -97,22 +84,12 @@ export function PostosPage() {
   const [impFileName, setImpFileName] = useState('');
   const [impStreaming, setImpStreaming] = useState(false);
   const [impConfirming, setImpConfirming] = useState(false);
-  const [impPaused, setImpPaused] = useState(false);
   const [impItems, setImpItems] = useState<ImportPostoPreviewItem[]>([]);
   const [impResumo, setImpResumo] = useState({ total: 0, atualizar: 0, novos: 0, similares: 0, erros: 0 });
   const [impSaveProgress, setImpSaveProgress] = useState<{ processed: number; total: number } | null>(null);
   const [impError, setImpError] = useState('');
-  const isPausedRef = useRef(false);
-  const abortRef = useRef<AbortController | null>(null);
-
-  function changeViewMode(mode: ViewMode) {
-    setViewMode(mode);
-    try {
-      localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
-    } catch {
-      // ignore
-    }
-  }
+  const { paused: impPaused, isPausedRef, startController, togglePause: togglePauseStream, cancel: cancelStreamCtrl } =
+    useNdjsonStreamControls();
 
   async function load() {
     setLoading(true);
@@ -242,16 +219,8 @@ export function PostosPage() {
     await load();
   }
 
-  function togglePauseStream() {
-    const next = !impPaused;
-    isPausedRef.current = next;
-    setImpPaused(next);
-  }
-
   function cancelStream() {
-    isPausedRef.current = false;
-    setImpPaused(false);
-    abortRef.current?.abort();
+    cancelStreamCtrl();
     setImpStreaming(false);
     setImpConfirming(false);
   }
@@ -273,13 +242,10 @@ export function PostosPage() {
     setImpResumo({ total: 0, atualizar: 0, novos: 0, similares: 0, erros: 0 });
     setImpSaveProgress(null);
     setImpError('');
-    setImpPaused(false);
-    isPausedRef.current = false;
     setImpOpen(true);
     setImpStreaming(true);
 
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
+    const ctrl = startController();
 
     const fd = new FormData();
     fd.append('arquivo', file);
@@ -323,12 +289,9 @@ export function PostosPage() {
 
     setImpError('');
     setImpConfirming(true);
-    setImpPaused(false);
-    isPausedRef.current = false;
     setImpSaveProgress({ processed: 0, total: validItems.length });
 
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
+    const ctrl = startController();
 
     try {
       let summaryMsg = '';
@@ -542,34 +505,12 @@ export function PostosPage() {
               ))}
             </div>
 
-            <div
-              role="group"
-              aria-label="Modo de visualização de postos"
-              className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-semibold shadow-2xs"
-            >
-              {(
-                [
-                  ['details', 'Detalhes', List],
-                  ['small', 'Ícones Pequenos', Grid3x3],
-                  ['medium', 'Ícones Médios', LayoutGrid],
-                  ['large', 'Ícones Grandes', Square],
-                ] as const
-              ).map(([mode, label, Icon]) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={viewMode === mode}
-                  onClick={() => changeViewMode(mode)}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition ${
-                    viewMode === mode ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                  title={label}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span className="hidden lg:inline">{label}</span>
-                </button>
-              ))}
-            </div>
+            <ViewModeSelector
+              value={viewMode}
+              onChange={changeViewMode}
+              ariaLabel="Modo de visualização de postos"
+              compactLabels
+            />
           </div>
         </div>
 

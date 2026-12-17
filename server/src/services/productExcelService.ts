@@ -1,5 +1,10 @@
-import fs from 'node:fs';
-import ExcelJS from 'exceljs';
+import {
+  cellToString,
+  loadFirstWorksheetFromStream,
+  parseActiveFlag,
+  parseExcelNumber,
+  parseOptionalId,
+} from './excelCellUtils.js';
 import { buildExcelBuffer } from './excelReportService.js';
 import { DEFAULT_STREAM_BATCH_SIZE, sleepYield } from './importStreamService.js';
 import { normalizeName } from './nameSimilarity.js';
@@ -27,39 +32,6 @@ export interface ParsedProductImportRow {
   estoque_minimo: number;
   codigos_barras: string[];
   ativo: boolean;
-}
-
-function cellToString(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'object' && val !== null) {
-    const obj = val as Record<string, unknown>;
-    if (typeof obj.text === 'string') return obj.text.trim();
-    if (obj.result !== undefined) return cellToString(obj.result);
-    if (Array.isArray(obj.richText)) {
-      return obj.richText.map((r: { text?: string }) => r.text || '').join('').trim();
-    }
-  }
-  return String(val).trim();
-}
-
-function parseNumber(val: unknown): number {
-  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
-  const cleaned = cellToString(val).replace(/\s/g, '').replace(',', '.');
-  const n = Number(cleaned);
-  return Number.isFinite(n) ? n : 0;
-}
-
-function parseOptionalId(val: unknown): number | null {
-  const s = cellToString(val).replace(/^#/, '').trim();
-  if (!s) return null;
-  const n = Number(s);
-  return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-function parseActive(val: unknown): boolean {
-  const norm = normalizeName(cellToString(val));
-  if (!norm) return true;
-  return !['inativo', 'nao', 'false', '0', 'off'].includes(norm);
 }
 
 export async function buildProductsExcelBuffer(products: ProductExportRow[]): Promise<Buffer> {
@@ -102,14 +74,7 @@ export async function streamProductsXlsx(
   options: { batchSize?: number; shouldAbort?: () => boolean } = {}
 ): Promise<{ totalParsed: number }> {
   const batchSize = options.batchSize || DEFAULT_STREAM_BATCH_SIZE;
-  const wb = new ExcelJS.Workbook();
-  const rs = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
-  await wb.xlsx.read(rs);
-
-  const ws = wb.worksheets[0];
-  if (!ws) {
-    throw new Error('Planilha XLSX vazia (nenhuma aba encontrada).');
-  }
+  const ws = await loadFirstWorksheetFromStream(filePath);
 
   let headerRowFound = false;
   const colMap: Record<string, number> = {};
@@ -177,10 +142,10 @@ export async function streamProductsXlsx(
       tipo_material: colMap.tipo_material ? cellToString(row.getCell(colMap.tipo_material).value) : '',
       categoria: (colMap.categoria ? cellToString(row.getCell(colMap.categoria).value) : '') || 'Geral',
       unidade_padrao: (colMap.unidade_padrao ? cellToString(row.getCell(colMap.unidade_padrao).value) : 'UN').toUpperCase() || 'UN',
-      estoque_atual: colMap.estoque_atual ? parseNumber(row.getCell(colMap.estoque_atual).value) : 0,
-      estoque_minimo: colMap.estoque_minimo ? Math.max(0, parseNumber(row.getCell(colMap.estoque_minimo).value)) : 0,
+      estoque_atual: colMap.estoque_atual ? parseExcelNumber(row.getCell(colMap.estoque_atual).value) : 0,
+      estoque_minimo: colMap.estoque_minimo ? Math.max(0, parseExcelNumber(row.getCell(colMap.estoque_minimo).value)) : 0,
       codigos_barras,
-      ativo: colMap.ativo ? parseActive(row.getCell(colMap.ativo).value) : true,
+      ativo: colMap.ativo ? parseActiveFlag(row.getCell(colMap.ativo).value) : true,
     });
     totalParsed += 1;
 

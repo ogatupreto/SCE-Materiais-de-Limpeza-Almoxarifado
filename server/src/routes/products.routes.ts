@@ -1,11 +1,11 @@
 import { Router } from 'express';
 import path from 'node:path';
-import multer from 'multer';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { getDb, logAudit, runTransaction } from '../config/db.js';
 import { env } from '../config/env.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
+import { createImageUploadMiddleware, parsePositiveIntId } from '../middleware/routeHelpers.js';
 import {
   cleanupTempFiles,
   createDiskUploadSingle,
@@ -24,17 +24,7 @@ import { normalizeName } from '../services/nameSimilarity.js';
 const router = Router();
 router.use(requireAuth);
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    if (!/^image\/(png|jpeg|jpg|webp|gif|bmp|avif|heic|heif)$/i.test(file.mimetype || '')) {
-      cb(new Error('Envie apenas arquivos de imagem válidos (PNG, JPG, WebP ou GIF).'));
-      return;
-    }
-    cb(null, true);
-  },
-});
+const uploadFoto = createImageUploadMiddleware('foto', 10 * 1024 * 1024);
 const uploadProductsXlsx = createDiskUploadSingle('arquivo', MAX_IMPORT_STREAM_BYTES, ['.xlsx']);
 
 const productSchema = z.object({
@@ -599,8 +589,8 @@ router.post('/', (req, res) => {
 });
 
 router.put('/:id', (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
     return;
   }
@@ -687,17 +677,9 @@ router.put('/:id', (req, res) => {
   }
 });
 
-router.post('/:id/foto', (req, res, next) => {
-  upload.single('foto')(req, res, (err: unknown) => {
-    if (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Arquivo de foto inválido.' });
-      return;
-    }
-    next();
-  });
-}, async (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+router.post('/:id/foto', uploadFoto, async (req, res) => {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
     return;
   }
@@ -732,8 +714,8 @@ router.post('/:id/foto', (req, res, next) => {
 
 // Ajuste manual de estoque (apenas Admin)
 router.post('/:id/ajuste-estoque', requireAdmin, (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
     res.status(400).json({ error: 'ID de produto inválido.' });
     return;
   }
