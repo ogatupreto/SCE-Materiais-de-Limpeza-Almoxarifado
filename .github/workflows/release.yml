@@ -74,7 +74,7 @@ jobs:
           }
           EOF
 
-          echo "zip_name${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
         
       - name: Publicar Github Release
         uses: softprops/action-gh-release@v2
