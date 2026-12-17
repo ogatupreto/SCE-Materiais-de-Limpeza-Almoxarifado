@@ -4,18 +4,24 @@ import { KeyRound, Lock, PackageCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 
-export function LoginPage() {
-  const { login, logoutNotice } = useAuth();
+export function LoginPage({
+  forcePasswordChange = false,
+  initialNick = '',
+}: {
+  forcePasswordChange?: boolean;
+  initialNick?: string;
+} = {}) {
+  const { login, logout, logoutNotice } = useAuth();
   const navigate = useNavigate();
   const submitBtnRef = useRef<HTMLButtonElement | null>(null);
-  const [nick, setNick] = useState('');
+  const [nick, setNick] = useState(initialNick);
   const [senha, setSenha] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Modal alteração de senha própria
-  const [showChange, setShowChange] = useState(false);
-  const [cpNick, setCpNick] = useState('');
+  const [showChange, setShowChange] = useState(forcePasswordChange);
+  const [cpNick, setCpNick] = useState(initialNick);
   const [cpCpf, setCpCpf] = useState('');
   const [cpNasc, setCpNasc] = useState('');
   const [cpNovaSenha, setCpNovaSenha] = useState('');
@@ -70,6 +76,10 @@ export function LoginPage() {
       });
       setCpMsg(res.message || 'Senha alterada com sucesso!');
       setCpNovaSenha('');
+      if (forcePasswordChange) {
+        await logout();
+        setShowChange(false);
+      }
     } catch (err) {
       setCpErr(err instanceof Error ? err.message : 'Erro ao alterar senha.');
     }

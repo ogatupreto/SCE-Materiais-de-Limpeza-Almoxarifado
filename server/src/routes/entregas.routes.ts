@@ -55,7 +55,8 @@ function getEntregaCompleta(id: number): (Record<string, unknown> & {
 
   const impressoes = db
     .prepare(`
-      SELECT im.*, u.nome as usuario_nome
+      SELECT im.id, im.entrega_id, im.numero_impressao, im.nome_arquivo_pdf,
+             im.origem, im.usuario_id, im.impresso_em, u.nome as usuario_nome
       FROM entrega_impressoes im
       LEFT JOIN usuarios u ON u.id = im.usuario_id
       WHERE im.entrega_id = ?
@@ -122,8 +123,11 @@ router.post('/', (req, res) => {
         }
       }
 
-      const posto = db.prepare('SELECT id FROM postos_servico WHERE id = ?').get(parsed.data.posto_id);
+      const posto = db
+        .prepare('SELECT id, ativo FROM postos_servico WHERE id = ?')
+        .get(parsed.data.posto_id) as { id: number; ativo: number } | undefined;
       if (!posto) throw new Error('Posto de serviço não encontrado.');
+      if (!posto.ativo) throw new Error('Posto de serviço inativo não pode receber novas entregas.');
 
       const info = db
         .prepare(`
@@ -143,9 +147,10 @@ router.post('/', (req, res) => {
 
       for (const item of parsed.data.itens) {
         const prod = db
-          .prepare('SELECT id, unidade_padrao, estoque_atual FROM produtos WHERE id = ?')
-          .get(item.produto_id) as { id: number; unidade_padrao: string; estoque_atual: number } | undefined;
+          .prepare('SELECT id, unidade_padrao, estoque_atual, ativo FROM produtos WHERE id = ?')
+          .get(item.produto_id) as { id: number; unidade_padrao: string; estoque_atual: number; ativo: number } | undefined;
         if (!prod) throw new Error(`Produto #${item.produto_id} não encontrado.`);
+        if (!prod.ativo) throw new Error(`Produto #${item.produto_id} está inativo e não pode ser separado.`);
 
         const novoSaldo = Number((prod.estoque_atual - item.quantidade).toFixed(4));
         const alertaNegativo = novoSaldo < 0 ? 1 : 0;
@@ -204,6 +209,15 @@ router.put('/:id', (req, res) => {
         | undefined;
       if (!existing) throw new Error('NOT_FOUND');
       if (existing.status === 'CANCELADA') throw new Error('Pedido cancelado não pode ser editado.');
+      if (existing.status === 'ENTREGUE' && req.user!.tier !== 'ADMIN') {
+        throw new Error('FORBIDDEN_DELIVERED');
+      }
+
+      const posto = db
+        .prepare('SELECT id, ativo FROM postos_servico WHERE id = ?')
+        .get(parsed.data.posto_id) as { id: number; ativo: number } | undefined;
+      if (!posto) throw new Error('Posto de serviço não encontrado.');
+      if (!posto.ativo) throw new Error('Posto de serviço inativo não pode ser selecionado.');
 
       const wasDeducted = DEDUCTED_STATUSES.has(existing.status);
       // Mantém IMPRESSO/ENTREGUE se já estava impresso/entregue e o payload mandou PRONTO_PARA_ENTREGA
@@ -229,9 +243,10 @@ router.put('/:id', (req, res) => {
 
       for (const item of parsed.data.itens) {
         const prod = db
-          .prepare('SELECT id, unidade_padrao, estoque_atual FROM produtos WHERE id = ?')
-          .get(item.produto_id) as { id: number; unidade_padrao: string; estoque_atual: number } | undefined;
+          .prepare('SELECT id, unidade_padrao, estoque_atual, ativo FROM produtos WHERE id = ?')
+          .get(item.produto_id) as { id: number; unidade_padrao: string; estoque_atual: number; ativo: number } | undefined;
         if (!prod) throw new Error(`Produto #${item.produto_id} não encontrado.`);
+        if (!prod.ativo) throw new Error(`Produto #${item.produto_id} está inativo.`);
 
         const oldQty = oldMap.get(prod.id) || 0;
         const projectedSaldo = prod.estoque_atual + oldQty - item.quantidade;
@@ -297,6 +312,10 @@ router.put('/:id', (req, res) => {
       res.status(404).json({ error: 'Pedido não encontrado.' });
       return;
     }
+    if (msg === 'FORBIDDEN_DELIVERED') {
+      res.status(403).json({ error: 'Apenas administradores podem editar pedidos já entregues.' });
+      return;
+    }
     res.status(400).json({ error: msg || 'Erro ao atualizar pedido.' });
   }
 });
@@ -310,6 +329,10 @@ router.delete('/:id', (req, res) => {
         | { id: number; status: string }
         | undefined;
       if (!existing) throw new Error('NOT_FOUND');
+      if (existing.status === 'CANCELADA') throw new Error('ALREADY_CANCELED');
+      if (existing.status === 'ENTREGUE' && req.user!.tier !== 'ADMIN') {
+        throw new Error('FORBIDDEN_DELIVERED');
+      }
 
       if (DEDUCTED_STATUSES.has(existing.status)) {
         const items = db
@@ -349,6 +372,14 @@ router.delete('/:id', (req, res) => {
   } catch (err: unknown) {
     if (err instanceof Error && err.message === 'NOT_FOUND') {
       res.status(404).json({ error: 'Pedido não encontrado.' });
+      return;
+    }
+    if (err instanceof Error && err.message === 'ALREADY_CANCELED') {
+      res.status(400).json({ error: 'Pedido já está cancelado.' });
+      return;
+    }
+    if (err instanceof Error && err.message === 'FORBIDDEN_DELIVERED') {
+      res.status(403).json({ error: 'Apenas administradores podem cancelar pedidos já entregues.' });
       return;
     }
     throw err;
@@ -456,14 +487,38 @@ router.get('/:id/pdf', async (req, res) => {
   }
 });
 
+const confirmarEntregaSchema = z.object({
+  recebido_por: z.string().trim().min(2, 'Informe o nome de quem recebeu os materiais (mín. 2 caracteres).'),
+});
+
 // Confirmação opcional após folha voltar assinada
 router.post('/:id/confirmar-entrega', (req, res) => {
   const id = Number(req.params.id);
-  const recebidoPor = String(req.body?.recebido_por || '').trim();
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de pedido inválido.' });
+    return;
+  }
+  const parsed = confirmarEntregaSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Informe quem recebeu os materiais.' });
+    return;
+  }
+
+  const recebidoPor = parsed.data.recebido_por;
   const db = getDb();
-  const existing = db.prepare('SELECT id FROM entregas WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT id, status FROM entregas WHERE id = ?').get(id) as
+    | { id: number; status: string }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Pedido não encontrado.' });
+    return;
+  }
+  if (existing.status === 'CANCELADA') {
+    res.status(400).json({ error: 'Não é possível confirmar entrega de um pedido cancelado.' });
+    return;
+  }
+  if (existing.status === 'EM_SEPARACAO') {
+    res.status(400).json({ error: 'Finalize a separação antes de confirmar a entrega.' });
     return;
   }
 

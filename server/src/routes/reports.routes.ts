@@ -8,6 +8,7 @@ import {
   cleanupTempFiles,
   createDiskUploadSingle,
   initNdjsonStream,
+  MAX_IMPORT_STREAM_BYTES,
   writeNdjsonEvent,
 } from '../services/importStreamService.js';
 import { findDuplicateOrSimilar, normalizeName } from '../services/nameSimilarity.js';
@@ -15,7 +16,7 @@ import { findDuplicateOrSimilar, normalizeName } from '../services/nameSimilarit
 const router = Router();
 router.use(requireAuth);
 
-const uploadXlsx = createDiskUploadSingle('arquivo');
+const uploadXlsx = createDiskUploadSingle('arquivo', MAX_IMPORT_STREAM_BYTES, ['.xlsx']);
 
 function resolveDateRange(query: Record<string, unknown>): { inicio: string; fim: string; label: string } {
   const preset = String(query.preset || '');

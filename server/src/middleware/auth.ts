@@ -70,6 +70,20 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     nick: row.nick,
     precisa_trocar_senha: row.precisa_trocar_senha,
   };
+
+  // Força troca de senha no backend antes de permitir uso de qualquer outra rota
+  const isAuthBypassRoute =
+    req.baseUrl === '/api/auth' &&
+    (req.path === '/me' || req.path === '/logout' || req.path === '/change-password');
+
+  if (row.precisa_trocar_senha === 1 && !isAuthBypassRoute) {
+    res.status(403).json({
+      error: 'Você precisa alterar sua senha antes de acessar o sistema.',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
+    return;
+  }
+
   next();
 }
 

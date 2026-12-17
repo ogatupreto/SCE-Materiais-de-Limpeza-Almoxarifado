@@ -6,6 +6,7 @@ import {
   cleanupTempFiles,
   createDiskUploadSingle,
   initNdjsonStream,
+  MAX_IMPORT_STREAM_BYTES,
   sleepYield,
   writeNdjsonEvent,
 } from '../services/importStreamService.js';
@@ -19,7 +20,7 @@ import {
 const router = Router();
 router.use(requireAuth);
 
-const uploadPostosXlsx = createDiskUploadSingle('arquivo');
+const uploadPostosXlsx = createDiskUploadSingle('arquivo', MAX_IMPORT_STREAM_BYTES, ['.xlsx']);
 
 const postoSchema = z.object({
   nome: z.string().trim().min(2),
@@ -33,7 +34,8 @@ const postoSchema = z.object({
 
 router.get('/', (req, res) => {
   const db = getDb();
-  const onlyActive = req.query.ativo !== 'all';
+  const isAdmin = req.user!.tier === 'ADMIN';
+  const onlyActive = !isAdmin || req.query.ativo !== 'all';
   const rows = db
     .prepare(
       onlyActive
@@ -42,14 +44,29 @@ router.get('/', (req, res) => {
     )
     .all() as Array<Record<string, unknown>>;
 
+  if (!isAdmin) {
+    res.json(
+      rows.map((r) => ({
+        id: r.id,
+        nome: r.nome,
+        codigo: r.codigo,
+        endereco_setor: r.endereco_setor,
+        responsavel: r.responsavel,
+        ativo: Boolean(r.ativo),
+      }))
+    );
+    return;
+  }
+
   res.json(rows.map((r) => ({ ...r, ativo: Boolean(r.ativo) })));
 });
 
 // Exportar listagem de postos em XLSX com ID único (Admin e Usuário)
 router.get('/export/xlsx', async (req, res) => {
   const db = getDb();
+  const isAdmin = req.user!.tier === 'ADMIN';
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-  const onlyActive = req.query.ativo === '1' || req.query.ativo === 'true';
+  const onlyActive = !isAdmin || req.query.ativo === '1' || req.query.ativo === 'true';
 
   let sql = 'SELECT * FROM postos_servico WHERE 1=1';
   const params: (string | number)[] = [];
@@ -57,14 +74,19 @@ router.get('/export/xlsx', async (req, res) => {
     sql += ' AND ativo = 1';
   }
   if (q) {
-    sql += ' AND (nome LIKE ? OR codigo LIKE ? OR responsavel LIKE ? OR endereco_setor LIKE ? OR telefone LIKE ?)';
+    sql += isAdmin
+      ? ' AND (nome LIKE ? OR codigo LIKE ? OR responsavel LIKE ? OR endereco_setor LIKE ? OR telefone LIKE ?)'
+      : ' AND (nome LIKE ? OR codigo LIKE ? OR responsavel LIKE ? OR endereco_setor LIKE ?)';
     const like = `%${q}%`;
-    params.push(like, like, like, like, like);
+    params.push(like, like, like, like);
+    if (isAdmin) params.push(like);
   }
   sql += ' ORDER BY id ASC';
 
   const rows = (db.prepare(sql).all(...params) as Array<Record<string, unknown>>).map((r) => ({
     ...r,
+    telefone: isAdmin ? r.telefone : '',
+    observacoes: isAdmin ? r.observacoes : '',
     ativo: Boolean(r.ativo),
   })) as unknown as PostoExportRow[];
 

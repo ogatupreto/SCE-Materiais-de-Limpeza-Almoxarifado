@@ -200,16 +200,18 @@ describe('Validação completa de rotas e fluxo de Logout', () => {
     expect(delPosto.status).toBe(200);
     expect(delPosto.body.inativado).toBe(true);
 
-    // Cancelamento de entrega estorna o saldo de volta (-2 + 5 = 3)
-    const cancelDel = await op.delete(`/api/entregas/${delId}`);
+    // Cancelamento de entrega já ENTREGUE exige Admin (USUARIO recebe 403) e estorna o saldo (-2 + 5 = 3)
+    expect((await op.delete(`/api/entregas/${delId}`)).status).toBe(403);
+    const cancelDel = await admin.delete(`/api/entregas/${delId}`);
     expect(cancelDel.status).toBe(200);
     const prodsAfter = await op.get('/api/products');
     expect(prodsAfter.body.find((x: { id: number }) => x.id === prodId).estoque_atual).toBe(3);
 
-    // Configurações + backup manual (Admin)
+    // Configurações + backup manual (Admin) — API retorna apenas o nome do arquivo sem vazar caminho interno
     expect((await admin.put('/api/settings').send({ empresa_nome: 'Almoxarifado Central' })).status).toBe(200);
     const bkpRes = await admin.post('/api/settings/backup');
     expect(bkpRes.status).toBe(200);
-    expect(fs.existsSync(bkpRes.body.file)).toBe(true);
+    expect(bkpRes.body.file).toMatch(/^almoxarifado-.*\.db$/);
+    expect(fs.existsSync(path.join(tmpDir, 'backups', bkpRes.body.file))).toBe(true);
   });
 });

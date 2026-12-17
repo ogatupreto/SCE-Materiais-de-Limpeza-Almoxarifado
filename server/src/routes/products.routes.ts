@@ -10,6 +10,7 @@ import {
   cleanupTempFiles,
   createDiskUploadSingle,
   initNdjsonStream,
+  MAX_IMPORT_STREAM_BYTES,
   sleepYield,
   writeNdjsonEvent,
 } from '../services/importStreamService.js';
@@ -26,8 +27,15 @@ router.use(requireAuth);
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!/^image\/(png|jpeg|jpg|webp|gif|bmp|avif|heic|heif)$/i.test(file.mimetype || '')) {
+      cb(new Error('Envie apenas arquivos de imagem válidos (PNG, JPG, WebP ou GIF).'));
+      return;
+    }
+    cb(null, true);
+  },
 });
-const uploadProductsXlsx = createDiskUploadSingle('arquivo');
+const uploadProductsXlsx = createDiskUploadSingle('arquivo', MAX_IMPORT_STREAM_BYTES, ['.xlsx']);
 
 const productSchema = z.object({
   nome: z.string().trim().min(2),
@@ -537,6 +545,10 @@ router.post('/', (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
     return;
   }
+  if (req.user!.tier !== 'ADMIN' && parsed.data.ativo === false) {
+    res.status(403).json({ error: 'Apenas administradores podem inativar produtos.' });
+    return;
+  }
 
   try {
     const id = runTransaction((db) => {
@@ -588,9 +600,17 @@ router.post('/', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de produto inválido.' });
+    return;
+  }
   const parsed = productSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
+    return;
+  }
+  if (req.user!.tier !== 'ADMIN' && parsed.data.ativo === false) {
+    res.status(403).json({ error: 'Apenas administradores podem inativar produtos.' });
     return;
   }
 
@@ -667,8 +687,20 @@ router.put('/:id', (req, res) => {
   }
 });
 
-router.post('/:id/foto', upload.single('foto'), async (req, res) => {
+router.post('/:id/foto', (req, res, next) => {
+  upload.single('foto')(req, res, (err: unknown) => {
+    if (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Arquivo de foto inválido.' });
+      return;
+    }
+    next();
+  });
+}, async (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de produto inválido.' });
+    return;
+  }
   if (!req.file) {
     res.status(400).json({ error: 'Envie uma imagem.' });
     return;
@@ -701,6 +733,10 @@ router.post('/:id/foto', upload.single('foto'), async (req, res) => {
 // Ajuste manual de estoque (apenas Admin)
 router.post('/:id/ajuste-estoque', requireAdmin, (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de produto inválido.' });
+    return;
+  }
   const parsed = ajusteSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });

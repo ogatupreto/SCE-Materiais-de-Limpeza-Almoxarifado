@@ -3,6 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
+import { requireAuth } from './middleware/auth.js';
 import healthRoutes from './routes/health.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import usersRoutes from './routes/users.routes.js';
@@ -16,16 +17,26 @@ import settingsRoutes from './routes/settings.routes.js';
 
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
 
   // Compatibilidade com proxy corporativo interno
   app.set('trust proxy', true);
+
+  // Headers de segurança HTTP globais
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+    next();
+  });
 
   app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true }));
   app.use(cookieParser());
 
-  // Uploads locais (fotos de produtos e logos)
-  app.use('/uploads/produtos', express.static(env.uploadsDir, { maxAge: '7d' }));
+  // Uploads locais: fotos de produtos exigem autenticação; logos liberados para tela de login
+  app.use('/uploads/produtos', requireAuth, express.static(env.uploadsDir, { maxAge: '7d' }));
   app.use('/uploads/logos', express.static(env.logosDir, { maxAge: '7d' }));
 
   // API REST
@@ -60,11 +71,15 @@ export function createApp() {
     });
   }
 
-  // Error handler global
+  // Error handler global (não vaza mensagens internas do SQLite ou caminhos de disco)
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+      res.status(400).json({ error: 'JSON inválido na requisição.' });
+      return;
+    }
     console.error('[API Error]', err);
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Erro interno do servidor.',
+      error: 'Erro interno do servidor.',
     });
   });
 

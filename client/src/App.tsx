@@ -32,6 +32,10 @@ function AppRoutes() {
     return <LoginPage />;
   }
 
+  if (user.precisa_trocar_senha === 1) {
+    return <LoginPage forcePasswordChange initialNick={user.nick} />;
+  }
+
   return (
     <Layout>
       <Routes>

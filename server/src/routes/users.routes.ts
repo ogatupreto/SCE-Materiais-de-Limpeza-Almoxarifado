@@ -120,6 +120,11 @@ router.post('/', (req, res) => {
 
 router.put('/:id', (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de usuário inválido.' });
+    return;
+  }
+
   const parsed = updateUserSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Dados inválidos.' });
@@ -127,10 +132,41 @@ router.put('/:id', (req, res) => {
   }
 
   const db = getDb();
-  const existing = db.prepare('SELECT id FROM usuarios WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT id, tier, ativo FROM usuarios WHERE id = ?').get(id) as
+    | { id: number; tier: 'ADMIN' | 'USUARIO'; ativo: number }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Usuário não encontrado.' });
     return;
+  }
+
+  // Proteção contra auto-bloqueio e perda do último Administrador ativo
+  if (id === req.user!.id) {
+    if (parsed.data.ativo === false) {
+      res.status(400).json({ error: 'Você não pode desativar a própria conta de administrador.' });
+      return;
+    }
+    if (parsed.data.tier === 'USUARIO') {
+      res.status(400).json({ error: 'Você não pode rebaixar o próprio perfil de administrador.' });
+      return;
+    }
+  }
+
+  const isRemovingAdminPrivileges =
+    existing.tier === 'ADMIN' &&
+    Boolean(existing.ativo) &&
+    (parsed.data.ativo === false || parsed.data.tier === 'USUARIO');
+
+  if (isRemovingAdminPrivileges) {
+    const otherAdmins = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM usuarios WHERE tier = 'ADMIN' AND ativo = 1 AND id != ?")
+        .get(id) as { c: number }
+    ).c;
+    if (otherAdmins === 0) {
+      res.status(400).json({ error: 'Não é possível remover ou inativar o último administrador ativo do sistema.' });
+      return;
+    }
   }
 
   const fields: string[] = [];
@@ -176,6 +212,9 @@ router.put('/:id', (req, res) => {
 
   try {
     db.prepare(`UPDATE usuarios SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+    if (parsed.data.ativo === false) {
+      db.prepare('DELETE FROM sessoes WHERE usuario_id = ?').run(id);
+    }
     logAudit(req.user!.id, 'EDITAR_USUARIO', 'usuarios', id);
     res.json({ ok: true });
   } catch (err: unknown) {
@@ -190,6 +229,10 @@ router.put('/:id', (req, res) => {
 
 router.post('/:id/reset-password', (req, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de usuário inválido.' });
+    return;
+  }
   const parsed = resetPasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Senha inválida.' });

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getDb, logAudit, runTransaction } from '../config/db.js';
@@ -6,6 +7,7 @@ import {
   cleanupTempFiles,
   createDiskUploadArray,
   initNdjsonStream,
+  MAX_IMPORT_STREAM_BYTES,
   readFileStreamUtf8,
   sleepYield,
   writeNdjsonEvent,
@@ -15,7 +17,15 @@ import { importNfeXmlContent } from '../services/xmlWatcherService.js';
 const router = Router();
 router.use(requireAuth);
 
-const uploadXml = createDiskUploadArray('xmls', 50);
+const uploadXml = createDiskUploadArray('xmls', 50, MAX_IMPORT_STREAM_BYTES, ['.xml']);
+
+function sanitizeEntradaRow(row: Record<string, unknown>): Record<string, unknown> {
+  const { xml_arquivo_path, ...rest } = row;
+  return {
+    ...rest,
+    xml_arquivo: typeof xml_arquivo_path === 'string' && xml_arquivo_path ? path.basename(xml_arquivo_path) : '',
+  };
+}
 
 const confirmItemSchema = z.object({
   id: z.number().optional(),
@@ -93,7 +103,7 @@ function getEntradaCompleta(id: number) {
     `)
     .all(id);
 
-  return { ...entrada, itens };
+  return { ...sanitizeEntradaRow(entrada), itens };
 }
 
 router.get('/', (req, res) => {
@@ -121,7 +131,8 @@ router.get('/', (req, res) => {
   }
   sql += ' ORDER BY e.criado_em DESC LIMIT 200';
 
-  res.json(db.prepare(sql).all(...params));
+  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+  res.json(rows.map(sanitizeEntradaRow));
 });
 
 router.get('/chave/:chave', (req, res) => {

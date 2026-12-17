@@ -34,10 +34,27 @@ const diskStorage = multer.diskStorage({
   },
 });
 
-export function createDiskUploadSingle(fieldName: string, maxBytes = MAX_IMPORT_STREAM_BYTES) {
+export function createDiskUploadSingle(
+  fieldName: string,
+  maxBytes = MAX_IMPORT_STREAM_BYTES,
+  allowedExtensions?: string[]
+) {
+  const allowedSet = allowedExtensions?.length
+    ? new Set(allowedExtensions.map((e) => e.toLowerCase()))
+    : null;
   const uploader = multer({
     storage: diskStorage,
     limits: { fileSize: maxBytes, files: 1 },
+    fileFilter: (_req, file, cb) => {
+      if (allowedSet) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!allowedSet.has(ext)) {
+          cb(new Error(`Extensão de arquivo não permitida (${ext || 'sem extensão'}). Permitido: ${[...allowedSet].join(', ')}.`));
+          return;
+        }
+      }
+      cb(null, true);
+    },
   }).single(fieldName);
 
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -57,10 +74,28 @@ export function createDiskUploadSingle(fieldName: string, maxBytes = MAX_IMPORT_
   };
 }
 
-export function createDiskUploadArray(fieldName: string, maxCount = 50, maxTotalBytes = MAX_IMPORT_STREAM_BYTES) {
+export function createDiskUploadArray(
+  fieldName: string,
+  maxCount = 50,
+  maxTotalBytes = MAX_IMPORT_STREAM_BYTES,
+  allowedExtensions?: string[]
+) {
+  const allowedSet = allowedExtensions?.length
+    ? new Set(allowedExtensions.map((e) => e.toLowerCase()))
+    : null;
   const uploader = multer({
     storage: diskStorage,
     limits: { fileSize: maxTotalBytes, files: maxCount },
+    fileFilter: (_req, file, cb) => {
+      if (allowedSet) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (!allowedSet.has(ext)) {
+          cb(new Error(`Extensão de arquivo não permitida (${ext || 'sem extensão'}). Permitido: ${[...allowedSet].join(', ')}.`));
+          return;
+        }
+      }
+      cb(null, true);
+    },
   }).array(fieldName, maxCount);
 
   return (req: Request, res: Response, next: NextFunction): void => {

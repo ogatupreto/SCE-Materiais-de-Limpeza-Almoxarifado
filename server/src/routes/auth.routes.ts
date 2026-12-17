@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { getDb, logAudit } from '../config/db.js';
@@ -150,10 +151,16 @@ router.post('/change-password', rateLimit(10, 15 * 60 * 1000), (req, res) => {
     | { id: number; cpf_hash: string; data_nascimento: string; ativo: number }
     | undefined;
 
+  const expectedHash = hmacSensitive(cpfClean);
+  const hashMatches =
+    user !== undefined &&
+    user.cpf_hash.length === expectedHash.length &&
+    crypto.timingSafeEqual(Buffer.from(user.cpf_hash, 'utf8'), Buffer.from(expectedHash, 'utf8'));
+
   if (
     !user ||
     !user.ativo ||
-    user.cpf_hash !== hmacSensitive(cpfClean) ||
+    !hashMatches ||
     user.data_nascimento !== parsed.data.data_nascimento
   ) {
     res.status(400).json({
